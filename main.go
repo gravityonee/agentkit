@@ -181,6 +181,17 @@ func initProject(args []string) int {
 	} else {
 		fmt.Printf("Setup complete: %d file(s) created; existing files were skipped.\n", writes)
 	}
+	if cfg, state, _ := loadProjectManifest(target); state == "found" && cfg != nil {
+		var missingInManifest []string
+		for _, p := range selected {
+			if !contains(cfg.Providers, p) {
+				missingInManifest = append(missingInManifest, p)
+			}
+		}
+		if len(missingInManifest) > 0 {
+			fmt.Printf("Warning: existing agentkit.json does not list provider(s): %s (update providers in agentkit.json so status/diff/update track them)\n", strings.Join(missingInManifest, ","))
+		}
+	}
 	if writes == 0 {
 		fmt.Println("Nothing changed. Review existing files manually before updating them.")
 	}
@@ -330,6 +341,51 @@ func doctor(args []string) int {
 		issues++
 	}
 	stacks := detectProjectStacks(target)
+	var comboWarnings []string
+	agentsPath := filepath.Join(target, "AGENTS.md")
+	_, agentsErr := os.Stat(agentsPath)
+	agentsMissing := errors.Is(agentsErr, os.ErrNotExist)
+	if agentsMissing {
+		for _, p := range []string{"CLAUDE.md", filepath.FromSlash(".agents/rules/agentkit.md")} {
+			if info, err := os.Stat(filepath.Join(target, p)); err == nil && !info.IsDir() {
+				comboWarnings = append(comboWarnings, fmt.Sprintf("%s exists but AGENTS.md is missing (broken portable core reference)", filepath.ToSlash(p)))
+				issues++
+			}
+		}
+	}
+	var backupFiles []string
+	checkProviders := providers
+	checkProfile := "standard"
+	if cfg != nil && manifestState == "found" {
+		if len(cfg.Providers) > 0 {
+			checkProviders = cfg.Providers
+		}
+		if _, ok := profileSkills[cfg.Profile]; ok {
+			checkProfile = cfg.Profile
+		}
+	}
+	for _, mf := range desiredManagedFiles(checkProfile, checkProviders) {
+		bak := filepath.Join(target, mf.rel+".bak")
+		if info, err := os.Stat(bak); err == nil && !info.IsDir() {
+			backupFiles = append(backupFiles, filepath.ToSlash(mf.rel+".bak"))
+		}
+	}
+	checkSkills := profileSkills[checkProfile]
+	if len(checkSkills) == 0 {
+		checkSkills = allSkills
+	}
+	for _, skill := range checkSkills {
+		sharedPath := filepath.Join(target, ".agents", "skills", skill, "SKILL.md")
+		claudePath := filepath.Join(target, ".claude", "skills", skill, "SKILL.md")
+		sharedData, errS := os.ReadFile(sharedPath)
+		claudeData, errC := os.ReadFile(claudePath)
+		if errS == nil && errC == nil {
+			if !bytes.Equal(normalizeLineEndings(sharedData), normalizeLineEndings(claudeData)) {
+				comboWarnings = append(comboWarnings, fmt.Sprintf("skill %s differs between .agents/skills and .claude/skills", skill))
+				issues++
+			}
+		}
+	}
 
 	if asJSON {
 		type stackJSON struct {
@@ -364,16 +420,20 @@ func doctor(args []string) int {
 				Status string `json:"status"`
 				Error  string `json:"error,omitempty"`
 			} `json:"lockfile"`
-			DetectedStacks []stackJSON `json:"detected_stacks"`
-			Issues         int         `json:"issues"`
+			DetectedStacks       []stackJSON `json:"detected_stacks"`
+			CrossProviderWarnings []string   `json:"cross_provider_warnings,omitempty"`
+			BackupFiles          []string    `json:"backup_files,omitempty"`
+			Issues               int         `json:"issues"`
 		}{
-			Version:        version,
-			Runtime:        runtime.GOOS + "/" + runtime.GOARCH,
-			Target:         target,
-			GitFound:       gitFound,
-			ProviderCLIs:   providerCLI,
-			DetectedStacks: stackList,
-			Issues:         issues,
+			Version:               version,
+			Runtime:               runtime.GOOS + "/" + runtime.GOARCH,
+			Target:                target,
+			GitFound:              gitFound,
+			ProviderCLIs:          providerCLI,
+			DetectedStacks:        stackList,
+			CrossProviderWarnings: comboWarnings,
+			BackupFiles:           backupFiles,
+			Issues:                issues,
 		}
 		report.Memora.EndpointEnv = urlEnv
 		report.Memora.TokenEnv = tokenEnv
@@ -451,6 +511,12 @@ func doctor(args []string) int {
 			names = append(names, fmt.Sprintf("%s (%s)", s.Name, s.Manifest))
 		}
 		fmt.Println("Detected stacks: " + strings.Join(names, ", "))
+	}
+	for _, w := range comboWarnings {
+		fmt.Println("Cross-provider warning: " + w)
+	}
+	if len(backupFiles) > 0 {
+		fmt.Println("Backup files found (review and remove before committing): " + strings.Join(backupFiles, ", "))
 	}
 	if strict && issues > 0 {
 		return 1
@@ -546,7 +612,11 @@ func diffCmd(args []string) int {
 	if code != 0 || target == "" {
 		return code
 	}
-	cfg, manifestState, _ := loadProjectManifest(target)
+	cfg, manifestState, manifestErr := loadProjectManifest(target)
+	if manifestState == "invalid" || manifestState == "unreadable" {
+		fmt.Fprintf(os.Stderr, "Error: invalid agentkit.json (%v); fix manifest before running diff\n", manifestErr)
+		return 1
+	}
 	selectedProviders := providers
 	profile := "standard"
 	if manifestState == "found" && cfg != nil {
@@ -661,7 +731,11 @@ func updateCmd(args []string) int {
 		fmt.Fprintf(os.Stderr, "Error: target directory does not exist or is not a directory: %s\n", target)
 		return 2
 	}
-	cfg, manifestState, _ := loadProjectManifest(target)
+	cfg, manifestState, manifestErr := loadProjectManifest(target)
+	if manifestState == "invalid" || manifestState == "unreadable" {
+		fmt.Fprintf(os.Stderr, "Error: invalid agentkit.json (%v); fix manifest before running update\n", manifestErr)
+		return 1
+	}
 	selectedProviders := providers
 	profile := "standard"
 	if manifestState == "found" && cfg != nil {
@@ -673,7 +747,7 @@ func updateCmd(args []string) int {
 		}
 	}
 	fmt.Printf("AgentKit update -> %s (profile=%s, providers=%s)\n", target, profile, strings.Join(selectedProviders, ","))
-	created, updated, skipped, identical := 0, 0, 0, 0
+	created, updated, skipped, identical, backups := 0, 0, 0, 0, 0
 	for _, mf := range desiredManagedFiles(profile, selectedProviders) {
 		expected, err := kit.ReadFile(mf.source)
 		if err != nil {
@@ -729,6 +803,7 @@ func updateCmd(args []string) int {
 				return reportErr(fmt.Errorf("backup %s: %w", full, err))
 			}
 			fmt.Printf("BACKUP: %s.bak\n", full)
+			backups++
 		}
 		if err := os.WriteFile(full, nextContent, 0o644); err != nil {
 			return reportErr(fmt.Errorf("update %s: %w", full, err))
@@ -745,6 +820,9 @@ func updateCmd(args []string) int {
 		fmt.Printf("Preview complete: %d would create, %d would update, %d skipped, %d identical.\n", created, updated, skipped, identical)
 	} else {
 		fmt.Printf("Update complete: %d created, %d updated, %d skipped, %d identical.\n", created, updated, skipped, identical)
+		if backups > 0 {
+			fmt.Printf("Note: %d .bak backup file(s) created; review and delete them before committing.\n", backups)
+		}
 	}
 	return 0
 }

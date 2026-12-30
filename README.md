@@ -42,19 +42,70 @@ AgentKit is a standalone Go CLI (standard library only) that sets up project rul
 
 ## Quick Start
 
-Building from source requires **Go 1.22+**. Target machines running the compiled binary do not need Go installed.
+The fastest way to use AgentKit is to download a prebuilt binary from [GitHub Releases](https://github.com/gravityonee/agentkit/releases) — no Go, Python, or Node.js required.
 
-### Linux / macOS
+### Option 1: Install from Prebuilt Binary (Recommended)
+
+#### Linux (x64)
 
 ```bash
+curl -fsSLO https://github.com/gravityonee/agentkit/releases/download/v0.0.1/agentkit-linux-amd64
+curl -fsSLO https://github.com/gravityonee/agentkit/releases/download/v0.0.1/checksums.txt
+sha256sum -c checksums.txt --ignore-missing
+chmod +x agentkit-linux-amd64
+mkdir -p ~/.local/bin && mv agentkit-linux-amd64 ~/.local/bin/agentkit
+agentkit version
+```
+
+*(For ARM64, replace `agentkit-linux-amd64` with `agentkit-linux-arm64`. Make sure `~/.local/bin` is in your `PATH`, or move to `/usr/local/bin/agentkit` with `sudo`.)*
+
+#### macOS (Apple Silicon / Intel)
+
+```bash
+# Use agentkit-darwin-amd64 on Intel Macs
+BIN="agentkit-darwin-arm64"
+curl -fsSLO "https://github.com/gravityonee/agentkit/releases/download/v0.0.1/${BIN}"
+curl -fsSLO https://github.com/gravityonee/agentkit/releases/download/v0.0.1/checksums.txt
+grep "${BIN}" checksums.txt | shasum -a 256 -c -
+chmod +x "${BIN}"
+mkdir -p ~/.local/bin && mv "${BIN}" ~/.local/bin/agentkit
+agentkit version
+```
+
+#### Windows (PowerShell)
+
+```powershell
+# Use agentkit-windows-arm64.exe on Windows ARM64
+$bin = "agentkit-windows-amd64.exe"
+$dir = "$env:LOCALAPPDATA\Programs\agentkit"
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+Invoke-WebRequest "https://github.com/gravityonee/agentkit/releases/download/v0.0.1/$bin" -OutFile "$dir\agentkit.exe"
+Invoke-WebRequest "https://github.com/gravityonee/agentkit/releases/download/v0.0.1/checksums.txt" -OutFile "$dir\checksums.txt"
+Get-FileHash "$dir\agentkit.exe" -Algorithm SHA256
+# Optional: run directly, or add $dir to your User PATH
+& "$dir\agentkit.exe" version
+```
+
+#### Initialize Your Project
+
+```bash
+agentkit init --provider all --profile standard --detect
+agentkit doctor
+```
+
+### Option 2: Build from Source
+
+Building from source requires **Go 1.22+**. Target machines running the compiled binary do not need Go installed.
+
+```bash
+# Linux / macOS
 go build -trimpath -ldflags="-s -w" -o agentkit .
 ./agentkit init --provider all --profile standard
 ./agentkit doctor
 ```
 
-### Windows PowerShell
-
 ```powershell
+# Windows PowerShell
 go build -trimpath -ldflags="-s -w" -o agentkit.exe .
 .\agentkit.exe init --provider all --profile standard
 .\agentkit.exe doctor
@@ -121,10 +172,10 @@ agentkit help [command]
 
 | Command | Description |
 |---|---|
-| `init` | Installs `AGENTS.md`, provider entry points, profile-scoped skills, and `agentkit.json`. Existing files are skipped and never overwritten. Use `--detect` to append observed stack manifests/commands to a newly created `AGENTS.md`. |
-| `update` | Adds missing managed files and optionally replaces modified files when `--yes` is passed (writes a `.bak` backup by default). Never overwrites `agentkit.json` or `agentkit.lock.json`. |
-| `diff` | Compares managed files in the target project against the embedded templates and skills (`OK`, `MODIFIED`, `MISSING`). |
-| `doctor` | Checks runtime details, optional `git` and provider CLIs, detected project stacks, Memora environment status (without printing values), and JSON validity of `agentkit.json` and `agentkit.lock.json`. |
+| `init` | Installs `AGENTS.md`, provider entry points, profile-scoped skills, and `agentkit.json`. Existing files are skipped and never overwritten (warns if an existing `agentkit.json` omits newly requested providers). Use `--detect` to append observed stack manifests/commands to a newly created `AGENTS.md`. |
+| `update` | Adds missing managed files and optionally replaces modified files when `--yes` is passed (writes a `.bak` backup by default and preserves detected command blocks). Fails fast on invalid `agentkit.json` and bumps `agentkit.json`'s `agentkit` version on `--yes`. |
+| `diff` | Compares managed files in the target project against the embedded templates and skills (`OK`, `MODIFIED`, `MISSING`). Fails fast on invalid `agentkit.json`. |
+| `doctor` | Checks runtime details, optional `git` and provider CLIs, detected project stacks, Memora environment status (without printing values), JSON/schema validity of `agentkit.json` and `agentkit.lock.json`, broken `AGENTS.md` core references, `.agents/skills` vs `.claude/skills` parity, and leftover `*.bak` backup files. |
 | `status` | Reports presence of AgentKit files based on `agentkit.json` (or all default paths if no manifest is found). |
 | `list` | Lists available profiles, providers, and skills per profile. |
 | `version` | Prints the binary version. |

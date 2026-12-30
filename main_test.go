@@ -543,3 +543,74 @@ func TestJSONOutputsAndHelpSubcommand(t *testing.T) {
 		t.Fatalf("expected help init to print init flags, got code=%d stderr:\n%s", helpCode, helpErr)
 	}
 }
+
+func TestDoctorCrossProviderWarningAndBackupFiles(t *testing.T) {
+	dir := t.TempDir()
+	// CLAUDE.md present without AGENTS.md -> broken portable core reference.
+	if err := os.WriteFile(filepath.Join(dir, "CLAUDE.md"), []byte("# Claude\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md.bak"), []byte("# old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, out, _ := captureOutput(t, func() int {
+		return run([]string{"doctor", "--target", dir, "--strict"})
+	})
+	if code != 1 {
+		t.Fatalf("expected strict doctor exit 1 for broken portable core, got %d out:\n%s", code, out)
+	}
+	if !strings.Contains(out, "Cross-provider warning: CLAUDE.md exists but AGENTS.md is missing") {
+		t.Fatalf("expected cross-provider warning, got:\n%s", out)
+	}
+	if !strings.Contains(out, "Backup files found") || !strings.Contains(out, "AGENTS.md.bak") {
+		t.Fatalf("expected backup files warning, got:\n%s", out)
+	}
+}
+
+func TestUpdateAndDiffRejectInvalidManifest(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "agentkit.json"), []byte("{bad-json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []string{"diff", "update"} {
+		code, _, errOut := captureOutput(t, func() int {
+			return run([]string{cmd, "--target", dir})
+		})
+		if code != 1 || !strings.Contains(errOut, "invalid agentkit.json") {
+			t.Fatalf("expected %s to fail on invalid manifest, got code=%d stderr=%s", cmd, code, errOut)
+		}
+	}
+	assertFileMissing(t, filepath.Join(dir, "AGENTS.md"))
+}
+
+func TestDoctorSkillParityDriftAndInitProviderMismatch(t *testing.T) {
+	dir := t.TempDir()
+	// Init with codex only, then run init with claude -> warns about agentkit.json missing claude.
+	code, _, errOut := captureOutput(t, func() int {
+		return run([]string{"init", "--provider", "codex", "--profile", "minimal", "--target", dir})
+	})
+	if code != 0 {
+		t.Fatalf("init codex failed: code=%d stderr=%s", code, errOut)
+	}
+	code, out, errOut := captureOutput(t, func() int {
+		return run([]string{"init", "--provider", "claude", "--profile", "minimal", "--target", dir})
+	})
+	if code != 0 {
+		t.Fatalf("init claude failed: code=%d stderr=%s", code, errOut)
+	}
+	if !strings.Contains(out, "does not list provider(s): claude") {
+		t.Fatalf("expected warning about missing claude in agentkit.json, got:\n%s", out)
+	}
+
+	// Drift between .agents/skills and .claude/skills must trigger doctor --strict failure.
+	claudeSkill := filepath.Join(dir, ".claude", "skills", "agentkit-project-bootstrap", "SKILL.md")
+	if err := os.WriteFile(claudeSkill, []byte("# diverged skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	docCode, docOut, _ := captureOutput(t, func() int {
+		return run([]string{"doctor", "--target", dir, "--strict"})
+	})
+	if docCode != 1 || !strings.Contains(docOut, "skill agentkit-project-bootstrap differs between .agents/skills and .claude/skills") {
+		t.Fatalf("expected skill parity warning with exit 1, got code=%d out:\n%s", docCode, docOut)
+	}
+}
