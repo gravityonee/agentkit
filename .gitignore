@@ -1,0 +1,9 @@
+# Build outputs
+dist/
+agentkit
+agentkit.exe
+*.exe
+
+# OS files
+.DS_Store
+Thumbs.db
