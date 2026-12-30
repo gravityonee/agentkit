@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "note": "Optional upstream tool pins. Fill exact versions after choosing project-compatible releases; AgentKit does not download tools.",
+  "tools": {
+    "openspec": null,
+    "superpowers": null,
+    "memora": null,
+    "graphify": null,
+    "rtk": null,
+    "context_mode": null,
+    "ponytail": null,
+    "anti_slop": null
+  }
+}

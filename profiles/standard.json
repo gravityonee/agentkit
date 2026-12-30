@@ -1,0 +1,4 @@
+{
+  "description": "Spec-first and review-oriented baseline.",
+  "rules": ["inspect before editing", "make the smallest coherent change", "preserve existing conventions", "report what was actually verified", "define acceptance criteria before implementation", "separate implementation and independent review", "isolate parallel work with worktrees and file ownership", "verify remembered facts against current source"]
+}

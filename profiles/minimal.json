@@ -1,0 +1,4 @@
+{
+  "description": "Small baseline for any repository.",
+  "rules": ["inspect before editing", "make the smallest coherent change", "preserve existing conventions", "report what was actually verified"]
+}

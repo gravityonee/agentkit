@@ -1,0 +1,13 @@
+{
+  "name": "AgentKit",
+  "schema_version": 1,
+  "providers": ["codex", "claude", "antigravity"],
+  "profiles": ["minimal", "standard"],
+  "portable_core": "AGENTS.md + .agents/skills",
+  "principles": [
+    "specs are the durable source of truth",
+    "one owner per workflow responsibility",
+    "parallel changes use isolated worktrees and explicit file ownership",
+    "secrets never enter instructions, memory, or version control"
+  ]
+}
