@@ -46,7 +46,23 @@ The fastest way to use AgentKit is to download a prebuilt binary from [GitHub Re
 
 ### Option 1: Install from Prebuilt Binary (Recommended)
 
-#### Linux (x64)
+#### One-Line Install (Auto-Detect OS/Arch + Verify SHA-256)
+
+**Windows PowerShell:**
+
+```powershell
+$arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "amd64" }; $bin = "agentkit-windows-$arch.exe"; $dir = "$env:LOCALAPPDATA\Programs\agentkit"; $base = "https://github.com/gravityonee/agentkit/releases/download/v0.0.1"; New-Item -ItemType Directory -Force -Path $dir | Out-Null; Invoke-WebRequest "$base/$bin" -OutFile "$dir\agentkit.exe"; Invoke-WebRequest "$base/checksums.txt" -OutFile "$dir\checksums.txt"; $actual = (Get-FileHash "$dir\agentkit.exe" -Algorithm SHA256).Hash.ToLowerInvariant(); $expected = (Select-String -Path "$dir\checksums.txt" -Pattern "  $bin$").Line.Split(" ")[0]; if ($actual -ne $expected) { Remove-Item "$dir\agentkit.exe" -Force; throw "SHA-256 mismatch!" }; $userPath = [Environment]::GetEnvironmentVariable("Path", "User"); if ($userPath -notlike "*$dir*") { [Environment]::SetEnvironmentVariable("Path", "$userPath;$dir", "User") }; $env:Path = "$env:Path;$dir"; agentkit version
+```
+
+**Linux / macOS (Bash / Zsh):**
+
+```bash
+os=$(uname -s | tr '[:upper:]' '[:lower:]'); arch=$(uname -m); case "$arch" in x86_64|amd64) arch=amd64;; arm64|aarch64) arch=arm64;; *) echo "Unsupported arch: $arch"; exit 1;; esac; bin="agentkit-${os}-${arch}"; base="https://github.com/gravityonee/agentkit/releases/download/v0.0.1"; tmp=$(mktemp -d); curl -fsSL "$base/$bin" -o "$tmp/$bin" && curl -fsSL "$base/checksums.txt" -o "$tmp/checksums.txt" && (cd "$tmp" && if command -v sha256sum >/dev/null 2>&1; then grep "  $bin$" checksums.txt | sha256sum -c -; else grep "  $bin$" checksums.txt | shasum -a 256 -c -; fi) && mkdir -p "$HOME/.local/bin" && mv "$tmp/$bin" "$HOME/.local/bin/agentkit" && chmod +x "$HOME/.local/bin/agentkit" && rm -rf "$tmp" && export PATH="$HOME/.local/bin:$PATH" && agentkit version
+```
+
+*(For future Linux/macOS shell sessions, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.bashrc` or `~/.zshrc` if it is not already present.)*
+
+#### Step-by-Step: Linux (x64)
 
 ```bash
 curl -fsSLO https://github.com/gravityonee/agentkit/releases/download/v0.0.1/agentkit-linux-amd64
