@@ -260,6 +260,8 @@ func TestInitValidationErrors(t *testing.T) {
 		{"status", "--target", missing},
 		{"doctor", "--target", missing},
 		{"diff", "--target", missing},
+		{"update", "--target", missing},
+		{"update", "positional"},
 	}
 	for _, args := range cases {
 		code, _, _ := captureOutput(t, func() int { return run(args) })
@@ -306,5 +308,238 @@ func TestVersionMatchesConstant(t *testing.T) {
 	})
 	if code != 0 || strings.TrimSpace(out) != "AgentKit "+version {
 		t.Fatalf("unexpected version output: code=%d out=%q", code, out)
+	}
+}
+
+func TestDetectProjectStacksAndInitDetect(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module demo\n\ngo 1.22\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pkg := `{"name":"demo","scripts":{"test":"vitest","lint":"eslint ."}}`
+	if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(pkg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Cargo.toml"), []byte("[package]\nname='demo'\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stacks := detectProjectStacks(dir)
+	if len(stacks) != 3 {
+		t.Fatalf("expected 3 detected stacks, got %+v", stacks)
+	}
+
+	code, _, errOut := captureOutput(t, func() int {
+		return run([]string{"init", "--provider", "codex", "--profile", "minimal", "--target", dir, "--detect"})
+	})
+	if code != 0 {
+		t.Fatalf("init --detect failed: code=%d stderr=%s", code, errOut)
+	}
+	agentsData, err := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(agentsData)
+	for _, want := range []string{"## Detected project commands", "go vet ./...", "npm run lint", "npm test", "cargo test", detectedStartMarker, detectedEndMarker} {
+		if !strings.Contains(text, want) {
+			t.Errorf("expected AGENTS.md to contain %q, got:\n%s", want, text)
+		}
+	}
+
+	// diff --strict must treat AGENTS.md with the marked detected block as identical.
+	diffCode, diffOut, _ := captureOutput(t, func() int {
+		return run([]string{"diff", "--target", dir, "--strict"})
+	})
+	if diffCode != 0 || !strings.Contains(diffOut, "OK       AGENTS.md") {
+		t.Fatalf("expected clean diff after init --detect, got code=%d out:\n%s", diffCode, diffOut)
+	}
+
+	// Modify body outside the detected block -> update --yes must preserve the detected block.
+	modified := strings.Replace(text, "# Agent instructions (minimal)", "# Custom header", 1)
+	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte(modified), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	upCode, _, _ := captureOutput(t, func() int {
+		return run([]string{"update", "--target", dir, "--yes", "--backup=false"})
+	})
+	if upCode != 0 {
+		t.Fatalf("update --yes --backup=false failed: %d", upCode)
+	}
+	assertFileMissing(t, filepath.Join(dir, "AGENTS.md.bak"))
+	updatedData, _ := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
+	updatedText := string(updatedData)
+	if !strings.Contains(updatedText, "# Agent instructions (minimal)") || !strings.Contains(updatedText, "go vet ./...") {
+		t.Fatalf("expected update to restore template AND preserve detected block, got:\n%s", updatedText)
+	}
+
+	docCode, docOut, _ := captureOutput(t, func() int {
+		return run([]string{"doctor", "--target", dir})
+	})
+	if docCode != 0 || !strings.Contains(docOut, "Detected stacks: Go (go.mod), Node.js (package.json), Rust (Cargo.toml)") {
+		t.Fatalf("expected detected stacks in doctor output, got code=%d out:\n%s", docCode, docOut)
+	}
+}
+
+func TestDetectAdditionalStacks(t *testing.T) {
+	dir := t.TempDir()
+	for _, f := range []string{"pyproject.toml", "pom.xml", "composer.json"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte(""), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stacks := detectProjectStacks(dir)
+	if len(stacks) != 3 {
+		t.Fatalf("expected 3 stacks (Python, Java, PHP), got %+v", stacks)
+	}
+}
+
+func TestDoctorDeepManifestValidationAndCustomEnv(t *testing.T) {
+	dir := t.TempDir()
+	invalidManifest := `{"schema_version":0,"profile":"bogus","providers":["unknown"],"memory":{"endpoint_env":"CUSTOM_URL","token_env":"CUSTOM_TOKEN"}}`
+	if err := os.WriteFile(filepath.Join(dir, "agentkit.json"), []byte(invalidManifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CUSTOM_URL", "https://custom.invalid")
+	t.Setenv("CUSTOM_TOKEN", "dummy-token-value")
+	code, out, _ := captureOutput(t, func() int {
+		return run([]string{"doctor", "--target", dir, "--strict"})
+	})
+	if code != 1 {
+		t.Fatalf("expected strict doctor exit 1 for invalid manifest schema, got %d out:\n%s", code, out)
+	}
+	if !strings.Contains(out, "Memora env (CUSTOM_URL, CUSTOM_TOKEN): URL and token present") {
+		t.Fatalf("expected custom env names in output, got:\n%s", out)
+	}
+	if strings.Contains(out, "dummy-token-value") {
+		t.Fatalf("doctor leaked custom token value! out:\n%s", out)
+	}
+	for _, want := range []string{"schema_version must be positive", `unknown profile "bogus"`, `unknown provider "unknown"`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected doctor output to contain %q, got:\n%s", want, out)
+		}
+	}
+}
+
+func TestUpdateCommand(t *testing.T) {
+	dir := t.TempDir()
+	code, _, errOut := captureOutput(t, func() int {
+		return run([]string{"init", "--provider", "codex", "--profile", "minimal", "--target", dir})
+	})
+	if code != 0 {
+		t.Fatalf("init failed: code=%d stderr=%s", code, errOut)
+	}
+
+	agentsPath := filepath.Join(dir, "AGENTS.md")
+	skillPath := filepath.Join(dir, ".agents", "skills", "agentkit-project-bootstrap", "SKILL.md")
+	if err := os.WriteFile(agentsPath, []byte("# custom\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(skillPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default update creates missing file and skips modified file.
+	upCode, upOut, _ := captureOutput(t, func() int {
+		return run([]string{"update", "--target", dir})
+	})
+	if upCode != 0 || !strings.Contains(upOut, "SKIP modified:") {
+		t.Fatalf("expected update skip modified, got code=%d out:\n%s", upCode, upOut)
+	}
+	assertFileExists(t, skillPath)
+	got, _ := os.ReadFile(agentsPath)
+	if string(got) != "# custom\n" {
+		t.Fatalf("modified AGENTS.md should not be overwritten without --yes")
+	}
+
+	// Dry-run with --yes does not modify or create backup.
+	upCode, upOut, _ = captureOutput(t, func() int {
+		return run([]string{"update", "--target", dir, "--yes", "--dry-run"})
+	})
+	if upCode != 0 || !strings.Contains(upOut, "WOULD BACKUP:") || !strings.Contains(upOut, "WOULD UPDATE:") {
+		t.Fatalf("expected dry-run backup/update output, got code=%d out:\n%s", upCode, upOut)
+	}
+	assertFileMissing(t, agentsPath+".bak")
+
+	// Update with --yes backs up and replaces modified file.
+	upCode, upOut, _ = captureOutput(t, func() int {
+		return run([]string{"update", "--target", dir, "--yes"})
+	})
+	if upCode != 0 || !strings.Contains(upOut, "BACKUP:") || !strings.Contains(upOut, "UPDATE:") {
+		t.Fatalf("expected backup/update output, got code=%d out:\n%s", upCode, upOut)
+	}
+	bak, err := os.ReadFile(agentsPath + ".bak")
+	if err != nil || string(bak) != "# custom\n" {
+		t.Fatalf("expected backup with original content, got %q (err=%v)", string(bak), err)
+	}
+	diffCode, _, _ := captureOutput(t, func() int {
+		return run([]string{"diff", "--target", dir, "--strict"})
+	})
+	if diffCode != 0 {
+		t.Fatalf("expected clean diff after update --yes, got code=%d", diffCode)
+	}
+}
+
+func TestUpdateBumpsManifestVersionPreservingCustomFields(t *testing.T) {
+	dir := t.TempDir()
+	code, _, errOut := captureOutput(t, func() int {
+		return run([]string{"init", "--provider", "codex", "--profile", "minimal", "--target", dir})
+	})
+	if code != 0 {
+		t.Fatalf("init failed: code=%d stderr=%s", code, errOut)
+	}
+	manifestPath := filepath.Join(dir, "agentkit.json")
+	oldManifest := `{"schema_version":1,"agentkit":"0.0.0","profile":"minimal","providers":["codex"],"custom_note":"keep-me"}`
+	if err := os.WriteFile(manifestPath, []byte(oldManifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	upCode, upOut, _ := captureOutput(t, func() int {
+		return run([]string{"update", "--target", dir, "--yes"})
+	})
+	if upCode != 0 || !strings.Contains(upOut, "UPDATE manifest version:") {
+		t.Fatalf("expected manifest version bump, got code=%d out:\n%s", upCode, upOut)
+	}
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if raw["agentkit"] != version {
+		t.Fatalf("expected agentkit=%s, got %v", version, raw["agentkit"])
+	}
+	if raw["custom_note"] != "keep-me" {
+		t.Fatalf("expected custom_note preserved, got %v", raw["custom_note"])
+	}
+}
+
+func TestJSONOutputsAndHelpSubcommand(t *testing.T) {
+	dir := t.TempDir()
+	code, _, errOut := captureOutput(t, func() int {
+		return run([]string{"init", "--provider", "codex", "--profile", "minimal", "--target", dir})
+	})
+	if code != 0 {
+		t.Fatalf("init failed: code=%d stderr=%s", code, errOut)
+	}
+
+	for _, cmd := range []string{"doctor", "status", "diff"} {
+		c, out, e := captureOutput(t, func() int {
+			return run([]string{cmd, "--target", dir, "--json"})
+		})
+		if c != 0 {
+			t.Fatalf("%s --json failed: code=%d stderr=%s", cmd, c, e)
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+			t.Fatalf("%s --json produced invalid JSON: %v\n%s", cmd, err, out)
+		}
+	}
+
+	helpCode, _, helpErr := captureOutput(t, func() int {
+		return run([]string{"help", "init"})
+	})
+	if helpCode != 0 || !strings.Contains(helpErr, "-detect") {
+		t.Fatalf("expected help init to print init flags, got code=%d stderr:\n%s", helpCode, helpErr)
 	}
 }

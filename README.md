@@ -109,19 +109,22 @@ Get-FileHash .\agentkit-windows-amd64.exe -Algorithm SHA256
 ## Command Reference
 
 ```text
-agentkit init [--provider all|codex,claude,antigravity] [--profile minimal|standard] [--target DIR] [--dry-run] [--lock]
-agentkit diff [--target DIR] [--strict]
-agentkit doctor [--target DIR] [--strict]
-agentkit status [--target DIR] [--strict]
+agentkit init [--provider all|codex,claude,antigravity] [--profile minimal|standard] [--target DIR] [--dry-run] [--lock] [--detect]
+agentkit update [--target DIR] [--dry-run] [--yes] [--backup]
+agentkit diff [--target DIR] [--strict] [--json]
+agentkit doctor [--target DIR] [--strict] [--json]
+agentkit status [--target DIR] [--strict] [--json]
 agentkit list
 agentkit version
+agentkit help [command]
 ```
 
 | Command | Description |
 |---|---|
-| `init` | Installs `AGENTS.md`, provider entry points, profile-scoped skills, and `agentkit.json`. Existing files are skipped and never overwritten. |
+| `init` | Installs `AGENTS.md`, provider entry points, profile-scoped skills, and `agentkit.json`. Existing files are skipped and never overwritten. Use `--detect` to append observed stack manifests/commands to a newly created `AGENTS.md`. |
+| `update` | Adds missing managed files and optionally replaces modified files when `--yes` is passed (writes a `.bak` backup by default). Never overwrites `agentkit.json` or `agentkit.lock.json`. |
 | `diff` | Compares managed files in the target project against the embedded templates and skills (`OK`, `MODIFIED`, `MISSING`). |
-| `doctor` | Checks runtime details, optional `git` and provider CLIs, Memora environment status (without printing values), and JSON validity of `agentkit.json` and `agentkit.lock.json`. |
+| `doctor` | Checks runtime details, optional `git` and provider CLIs, detected project stacks, Memora environment status (without printing values), and JSON validity of `agentkit.json` and `agentkit.lock.json`. |
 | `status` | Reports presence of AgentKit files based on `agentkit.json` (or all default paths if no manifest is found). |
 | `list` | Lists available profiles, providers, and skills per profile. |
 | `version` | Prints the binary version. |
@@ -132,8 +135,14 @@ agentkit version
 # Preview a minimal setup for Codex and Claude in another repository
 ./agentkit init --provider codex,claude --profile minimal --target ../service-a --dry-run
 
-# Initialize a standard setup with an optional agentkit.lock.json stub
-./agentkit init --provider antigravity --profile standard --lock
+# Initialize a standard setup with detected project commands and an optional lockfile stub
+./agentkit init --provider antigravity --profile standard --detect --lock
+
+# Preview managed-file updates after upgrading the AgentKit binary
+./agentkit update --target . --dry-run
+
+# Apply updates, keeping .bak backups for any modified files
+./agentkit update --target . --yes
 
 # Enforce completeness and zero drift in CI (exits 1 on issues)
 ./agentkit status --target . --strict
@@ -202,7 +211,8 @@ Provider names are case-insensitive and automatically deduplicated (for example,
 ## Repository Structure
 
 ```text
-.github/workflows/ci.yml   # Cross-OS CI workflow (go vet, go test, go build)
+.github/workflows/ci.yml        # Cross-OS CI workflow (go vet, go test, go build)
+.github/workflows/release.yml   # Tag-triggered cross-OS release + checksums
 docs/                      # Integrations, security, and compatibility guides
 profiles/                  # Definitions for minimal and standard profiles
 scripts/                   # Multi-platform build scripts with SHA-256 checksums
@@ -210,9 +220,10 @@ skills/                    # 5 portable AgentKit skills
 templates/                 # AGENTS.md, AGENTS.minimal.md, CLAUDE.md, and Antigravity rule templates
 catalog.json               # Starter kit repository metadata
 agentkit.lock.json         # Example optional upstream tool lockfile
-main.go / go.mod           # Go CLI (standard library only)
-main_test.go               # Unit tests for the CLI
-LICENSE                    # MIT license
+main.go / manifest.go / detect.go / go.mod   # Go CLI (standard library only)
+main_test.go                                 # Unit tests for the CLI
+CHANGELOG.md                                 # Release history
+LICENSE                                      # MIT license
 ```
 
 ---
