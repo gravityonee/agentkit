@@ -1,47 +1,48 @@
 # AgentKit
 
-> Portable starter kit untuk menstandarkan aturan, skills, dan workflow AI coding lintas project, OS, dan provider.
+> A portable starter kit for standardizing AI coding rules, skills, and workflows across projects, operating systems, and providers.
 
 ![Go 1.22+](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-none-2ea44f)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-555555)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
 
-AgentKit adalah CLI standalone berbasis Go (standard library saja) yang menyiapkan konfigurasi project dan skills portabel untuk **Codex**, **Claude Code**, dan **Google Antigravity**. Binary hasil build dapat dipindahkan ke mesin mana pun tanpa Python, Node.js, maupun hak administrator.
+AgentKit is a standalone Go CLI (standard library only) that sets up project rules and portable skills for **Codex**, **Claude Code**, and **Google Antigravity**. Once built, the binary can be copied to any machine without Python, Node.js, or administrator privileges.
 
-> **Prinsip utama:** AgentKit hanya menulis file teks biasa di dalam direktori project. Ia tidak menimpa file yang sudah ada, tidak memasang tool/MCP secara diam-diam, dan tidak pernah meminta atau menyimpan kredensial.
+> **Core principle:** AgentKit only writes plain text files inside the target project directory. It never overwrites existing files, never silently installs tools or MCP servers, and never asks for or stores credentials.
 
 ---
 
-## Daftar Isi
+## Table of Contents
 
-- [Fitur Utama](#fitur-utama)
+- [Key Features](#key-features)
 - [Quick Start](#quick-start)
-- [Referensi Command](#referensi-command)
+- [Cross-Platform Builds & Release Artifacts](#cross-platform-builds--release-artifacts)
+- [Command Reference](#command-reference)
 - [Exit Codes](#exit-codes)
-- [Provider & Profil](#provider--profil)
-- [Layout File yang Dipasang](#layout-file-yang-dipasang)
-- [Workflow yang Direkomendasikan](#workflow-yang-direkomendasikan)
-- [Struktur Repositori](#struktur-repositori)
-- [Pengembangan & Pengujian](#pengembangan--pengujian)
-- [Dokumentasi](#dokumentasi)
-- [Lisensi](#lisensi)
+- [Providers & Profiles](#providers--profiles)
+- [Installed File Layout](#installed-file-layout)
+- [Recommended Workflow](#recommended-workflow)
+- [Repository Structure](#repository-structure)
+- [Development & Testing](#development--testing)
+- [Documentation](#documentation)
+- [License](#license)
 
 ---
 
-## Fitur Utama
+## Key Features
 
-- **Portabel & tanpa dependency:** Satu binary Go tanpa runtime eksternal.
-- **Aman secara default:** `init` mendukung `--dry-run`, memakai `O_EXCL` agar tidak menimpa file existing, dan tidak mencetak nilai environment/secret pada `doctor`.
-- **Portable core konsisten:** `AGENTS.md` selalu dipasang sebagai sumber kebijakan bersama agar referensi dari `CLAUDE.md` dan `.agents/rules/agentkit.md` selalu valid.
-- **Deteksi drift:** Perintah `diff` membandingkan file project terhadap template bawaan dengan normalisasi line ending (`CRLF`/`LF`).
-- **Ramah CI:** Flag `--strict` pada `status`, `diff`, dan `doctor` mengembalikan exit code non-zero ketika ditemukan file hilang, drift, manifest/lockfile tidak valid, atau env Memora parsial.
+- **Portable & zero dependencies:** A single statically built Go binary with no external runtime requirements.
+- **Safe by default:** `init` supports `--dry-run`, uses `O_EXCL` to prevent overwriting existing files, and `doctor` never prints environment variable values or secrets.
+- **Consistent portable core:** `AGENTS.md` is always installed as the shared policy baseline so references from `CLAUDE.md` and `.agents/rules/agentkit.md` remain valid.
+- **Drift detection:** The `diff` command compares installed files against the embedded templates and skills with line-ending normalization (`CRLF`/`LF`).
+- **CI-friendly:** The `--strict` flag on `status`, `diff`, and `doctor` returns a non-zero exit code when missing files, drift, invalid manifests/lockfiles, or partial Memora environment variables are detected.
 
 ---
 
 ## Quick Start
 
-Kebutuhan build: **Go 1.22+**. Setelah binary selesai dibangun, mesin tujuan tidak memerlukan Go.
+Building from source requires **Go 1.22+**. Target machines running the compiled binary do not need Go installed.
 
 ### Linux / macOS
 
@@ -59,9 +60,11 @@ go build -trimpath -ldflags="-s -w" -o agentkit.exe .
 .\agentkit.exe doctor
 ```
 
-### Build Multi-Platform & Checksum
+---
 
-Gunakan skrip bawaan untuk menghasilkan binary `windows`, `linux`, dan `darwin` (`amd64` & `arm64`) beserta `checksums.txt` (SHA-256):
+## Cross-Platform Builds & Release Artifacts
+
+Use the provided build scripts to produce binaries for `windows`, `linux`, and `darwin` (`amd64` and `arm64`) along with `checksums.txt` (SHA-256) in `dist/`:
 
 ```bash
 # Linux / macOS: ./scripts/build.sh [output_dir] [version]
@@ -73,9 +76,37 @@ Gunakan skrip bawaan untuk menghasilkan binary `windows`, `linux`, dan `darwin` 
 .\scripts\build.ps1 -Output dist -Version 0.0.1
 ```
 
+Generated release artifacts:
+
+| Platform | Artifact |
+|---|---|
+| Windows x64 | `agentkit-windows-amd64.exe` |
+| Windows ARM64 | `agentkit-windows-arm64.exe` |
+| Linux x64 | `agentkit-linux-amd64` |
+| Linux ARM64 | `agentkit-linux-arm64` |
+| macOS Intel | `agentkit-darwin-amd64` |
+| macOS Apple Silicon | `agentkit-darwin-arm64` |
+| SHA-256 Checksums | `checksums.txt` |
+
+### Verifying and Running a Release Binary
+
+```bash
+# Linux / macOS
+sha256sum -c checksums.txt --ignore-missing
+chmod +x agentkit-linux-amd64
+./agentkit-linux-amd64 version
+```
+
+```powershell
+# Windows PowerShell
+Get-FileHash .\agentkit-windows-amd64.exe -Algorithm SHA256
+# Compare the hash against the matching entry in checksums.txt
+.\agentkit-windows-amd64.exe version
+```
+
 ---
 
-## Referensi Command
+## Command Reference
 
 ```text
 agentkit init [--provider all|codex,claude,antigravity] [--profile minimal|standard] [--target DIR] [--dry-run] [--lock]
@@ -86,105 +117,107 @@ agentkit list
 agentkit version
 ```
 
-| Command | Fungsi |
+| Command | Description |
 |---|---|
-| `init` | Memasang `AGENTS.md`, entry point provider, skills sesuai profil, dan `agentkit.json`. Tidak menimpa file yang sudah ada. |
-| `diff` | Membandingkan file terkelola di project terhadap template/skills bawaan (`OK`, `MODIFIED`, `MISSING`). |
-| `doctor` | Memeriksa runtime, ketersediaan `git` dan CLI provider (opsional), status env Memora tanpa membocorkan nilai, serta validitas `agentkit.json` dan `agentkit.lock.json`. |
-| `status` | Menampilkan status kelengkapan file AgentKit berdasarkan `agentkit.json` (atau semua path default bila manifest belum ada). |
-| `list` | Menampilkan daftar profil, provider, dan skills per profil. |
-| `version` | Menampilkan versi binary AgentKit. |
+| `init` | Installs `AGENTS.md`, provider entry points, profile-scoped skills, and `agentkit.json`. Existing files are skipped and never overwritten. |
+| `diff` | Compares managed files in the target project against the embedded templates and skills (`OK`, `MODIFIED`, `MISSING`). |
+| `doctor` | Checks runtime details, optional `git` and provider CLIs, Memora environment status (without printing values), and JSON validity of `agentkit.json` and `agentkit.lock.json`. |
+| `status` | Reports presence of AgentKit files based on `agentkit.json` (or all default paths if no manifest is found). |
+| `list` | Lists available profiles, providers, and skills per profile. |
+| `version` | Prints the binary version. |
 
-### Contoh Penggunaan
+### Examples
 
 ```bash
-# Pratinjau instalasi profil minimal untuk Codex dan Claude di project lain
+# Preview a minimal setup for Codex and Claude in another repository
 ./agentkit init --provider codex,claude --profile minimal --target ../service-a --dry-run
 
-# Pasang profil standard + stub agentkit.lock.json untuk Antigravity
+# Initialize a standard setup with an optional agentkit.lock.json stub
 ./agentkit init --provider antigravity --profile standard --lock
 
-# Cek drift dan kelengkapan di CI (exit 1 bila ada masalah)
+# Enforce completeness and zero drift in CI (exits 1 on issues)
 ./agentkit status --target . --strict
 ./agentkit diff --target . --strict
 ./agentkit doctor --target . --strict
 ```
 
-### Exit Codes
+---
 
-| Kode | Arti |
+## Exit Codes
+
+| Code | Meaning |
 |---|---|
-| `0` | Berhasil (atau tidak ada kegagalan pada mode `--strict`). |
-| `1` | Error runtime, atau ditemukan masalah/drift saat menggunakan `--strict`. |
-| `2` | Argumen, flag, profil, provider, atau direktori `--target` tidak valid. |
+| `0` | Success (or no issues reported under `--strict`). |
+| `1` | Runtime error, or issues/drift detected under `--strict`. |
+| `2` | Invalid arguments, flags, profile, provider, or missing `--target` directory. |
 
 ---
 
-## Provider & Profil
+## Providers & Profiles
 
-### Perbandingan Profil
+### Profile Comparison
 
-| Profil | Template `AGENTS.md` | Skills yang Dipasang | Cocok Untuk |
+| Profile | `AGENTS.md` Template | Installed Skills | Best For |
 |---|---|---|---|
-| `minimal` | `templates/AGENTS.minimal.md` | `agentkit-project-bootstrap` | Repository kecil atau adopsi bertahap |
-| `standard` | `templates/AGENTS.md` | Seluruh 5 skills (`spec-first`, `parallel-work`, `memory`, `quality-gate`, `project-bootstrap`) | Project tim dengan spec, review terpisah, worktree paralel, dan Memora |
+| `minimal` | `templates/AGENTS.minimal.md` | `agentkit-project-bootstrap` | Small repositories or gradual adoption |
+| `standard` | `templates/AGENTS.md` | All 5 skills (`spec-first`, `parallel-work`, `memory`, `quality-gate`, `project-bootstrap`) | Team projects using specs, independent review, parallel worktrees, and Memora |
 
-### Provider yang Didukung
+### Supported Providers
 
-- `codex` — menggunakan `AGENTS.md` dan `.agents/skills/`
-- `claude` — menggunakan `CLAUDE.md` dan `.claude/skills/` (serta `AGENTS.md` sebagai core)
-- `antigravity` — menggunakan `.agents/rules/agentkit.md` dan `.agents/skills/` (serta `AGENTS.md` sebagai core)
-- `all` — memasang seluruh provider di atas
+- `codex` — uses `AGENTS.md` and `.agents/skills/`
+- `claude` — uses `CLAUDE.md` and `.claude/skills/` (plus `AGENTS.md` as the portable core)
+- `antigravity` — uses `.agents/rules/agentkit.md` and `.agents/skills/` (plus `AGENTS.md` as the portable core)
+- `all` — installs all of the providers above
 
-Input provider bersifat case-insensitive dan menghapus duplikat secara otomatis (mis. `--provider Claude,codex`).
+Provider names are case-insensitive and automatically deduplicated (for example, `--provider Claude,codex`).
 
 ---
 
-## Layout File yang Dipasang
+## Installed File Layout
 
-| Path | Peran |
+| Path | Purpose |
 |---|---|
-| `AGENTS.md` | Kebijakan project bersama (portable core). |
-| `CLAUDE.md` | Entry point instruksi Claude Code. |
-| `.agents/rules/agentkit.md` | Aturan project untuk Google Antigravity. |
-| `.agents/skills/agentkit-*/SKILL.md` | Skills bersama untuk Codex dan Antigravity. |
-| `.claude/skills/agentkit-*/SKILL.md` | Salinan skills native untuk Claude Code. |
-| `agentkit.json` | Manifest project (profil, provider, rules, konfigurasi env Memora, kebijakan worktree). |
-| `agentkit.lock.json` | Opsional (dibuat dengan `init --lock`), untuk mencatat pin versi tool upstream secara manual. |
+| `AGENTS.md` | Shared repository policy (portable core). |
+| `CLAUDE.md` | Claude Code entry point instructions. |
+| `.agents/rules/agentkit.md` | Project rules for Google Antigravity. |
+| `.agents/skills/agentkit-*/SKILL.md` | Shared skills for Codex and Antigravity. |
+| `.claude/skills/agentkit-*/SKILL.md` | Native skills copy for Claude Code. |
+| `agentkit.json` | Project manifest (profile, providers, rules, Memora env names, worktree policy). |
+| `agentkit.lock.json` | Optional (created with `init --lock`), for manually pinning upstream tool versions. |
 
-> Metadata starter kit di root repository ini disimpan di `catalog.json` agar tidak bentrok dengan `agentkit.json` yang dihasilkan oleh `agentkit init`.
-
----
-
-## Workflow yang Direkomendasikan
-
-1. **Definisikan scope & acceptance criteria.** Gunakan OpenSpec untuk spesifikasi durable bila project sudah mengadopsinya.
-2. **Eksplorasi lebih dulu.** Peta kode, konvensi, dan command verifikasi harus berasal dari isi repo, bukan asumsi.
-3. **Isolasi pekerjaan paralel.** Gunakan branch/`git worktree` terpisah dengan ownership file yang jelas bila host mendukung dispatch worker.
-4. **Pisahkan implementasi dan review.** Laporkan hanya pemeriksaan dan test yang benar-benar dijalankan.
-5. **Jaga kebersihan memori & keamanan.** Simpan hanya fakta lintas sesi yang sudah diverifikasi ke Memora; jangan pernah menyimpan secret, token, atau dump log sensitif.
+> Metadata for this starter kit repository is stored in `catalog.json` so it does not collide with the `agentkit.json` file generated by `agentkit init`.
 
 ---
 
-## Struktur Repositori
+## Recommended Workflow
+
+1. **Define scope and acceptance criteria.** Use OpenSpec for durable specifications when a project adopts it.
+2. **Explore first.** Derive repository structure, conventions, and verification commands from source files rather than assumptions.
+3. **Isolate parallel work.** Use separate branches or `git worktree` instances with explicit file ownership when the host supports concurrent workers.
+4. **Separate implementation and review.** Report only commands and checks that were actually run.
+5. **Keep memory and secrets clean.** Store only concise, verified, cross-session facts in Memora; never store credentials, tokens, or raw sensitive logs.
+
+---
+
+## Repository Structure
 
 ```text
-.github/workflows/ci.yml   # CI lintas OS (go vet, go test, go build)
-docs/                      # Integrasi, keamanan, dan kompatibilitas
-profiles/                  # Definisi profil minimal & standard
-scripts/                   # Build multi-platform + checksum SHA-256
-skills/                    # 5 skills portable AgentKit
-templates/                 # Template AGENTS.md, AGENTS.minimal.md, CLAUDE.md, rule Antigravity
-catalog.json               # Metadata starter kit AgentKit
-agentkit.lock.json         # Contoh lockfile tool upstream opsional
-main.go / go.mod           # CLI Go (standard library only)
-main_test.go               # Unit test CLI
-LICENSE                    # Lisensi MIT
+.github/workflows/ci.yml   # Cross-OS CI workflow (go vet, go test, go build)
+docs/                      # Integrations, security, and compatibility guides
+profiles/                  # Definitions for minimal and standard profiles
+scripts/                   # Multi-platform build scripts with SHA-256 checksums
+skills/                    # 5 portable AgentKit skills
+templates/                 # AGENTS.md, AGENTS.minimal.md, CLAUDE.md, and Antigravity rule templates
+catalog.json               # Starter kit repository metadata
+agentkit.lock.json         # Example optional upstream tool lockfile
+main.go / go.mod           # Go CLI (standard library only)
+main_test.go               # Unit tests for the CLI
+LICENSE                    # MIT license
 ```
 
 ---
 
-## Pengembangan & Pengujian
+## Development & Testing
 
 ```bash
 go vet ./...
@@ -193,16 +226,16 @@ go test -v ./...
 
 ---
 
-## Dokumentasi
+## Documentation
 
-Skills upstream seperti Superpowers, Addy Agent Skills, Graphify, RTK, Context Mode, Ponytail, Anti-Slop, OpenSpec, dan Memora **tidak disalin** ke repository ini. Lihat dokumentasi berikut untuk batas peran dan praktik terbaik:
+Upstream tools and skills such as Superpowers, Addy Agent Skills, Graphify, RTK, Context Mode, Ponytail, Anti-Slop, OpenSpec, and Memora are **not vendored** in this repository. See the following guides for role boundaries and setup details:
 
-- [docs/integrations.md](docs/integrations.md) — peta tanggung jawab & urutan setup integrasi opsional
-- [docs/security.md](docs/security.md) — penanganan kredensial, memori, dan isolasi agen paralel
-- [docs/compatibility.md](docs/compatibility.md) — kompatibilitas OS dan konvensi tiap provider
+- [docs/integrations.md](docs/integrations.md) — responsibility map and recommended setup order for optional integrations
+- [docs/security.md](docs/security.md) — credential handling, memory governance, and parallel agent isolation
+- [docs/compatibility.md](docs/compatibility.md) — operating system support and provider conventions
 
 ---
 
-## Lisensi
+## License
 
-Dirilis di bawah lisensi [MIT](LICENSE).
+Released under the [MIT License](LICENSE).
