@@ -9,7 +9,7 @@
 
 AgentKit is a standalone Go CLI (standard library only) that sets up project rules and portable skills for **Codex**, **Claude Code**, and **Google Antigravity**. Once built, the binary can be copied to any machine without Python, Node.js, or administrator privileges.
 
-> **Core principle:** AgentKit only writes plain text files inside the target project directory. It never overwrites existing files, never silently installs tools or MCP servers, and never asks for or stores credentials.
+> **Core principle:** AgentKit writes project setup files without replacing existing files. Optional CLI installation only runs when selected with `--with` or `--bundle`; provider skills/MCP integration stays a separate step. AgentKit never asks for or stores credentials.
 
 ---
 
@@ -33,7 +33,7 @@ AgentKit is a standalone Go CLI (standard library only) that sets up project rul
 ## Key Features
 
 - **Portable & zero dependencies:** A single statically built Go binary with no external runtime requirements.
-- **Safe by default:** `init` supports `--dry-run`, uses `O_EXCL` to prevent overwriting existing files, and `doctor` never prints environment variable values or secrets.
+- **Safe by default:** `init` without an optional bundle installs only AgentKit core. It supports `--dry-run`, creates new files without replacing existing ones, and requires `--yes` plus a backup to update an existing environment profile or component lock.
 - **Consistent portable core:** `AGENTS.md` is always installed as the shared policy baseline so references from `CLAUDE.md` and `.agents/rules/agentkit.md` remain valid.
 - **Drift detection:** The `diff` command compares installed files against the embedded templates and skills with line-ending normalization (`CRLF`/`LF`).
 - **CI-friendly:** The `--strict` flag on `status`, `diff`, and `doctor` returns a non-zero exit code when missing files, drift, invalid manifests/lockfiles, or partial Memora environment variables are detected.
@@ -109,6 +109,17 @@ agentkit init --provider all --profile standard --detect
 agentkit doctor
 ```
 
+To describe different local and Codex Cloud profiles in the project manifest, select the environment explicitly:
+
+```bash
+agentkit init --environment local --provider codex --dry-run
+agentkit init --environment cloud --dry-run
+```
+
+Local profiles can select the providers AgentKit supports. The initial cloud profile targets Codex Cloud and uses Codex project instructions. The shared project rules remain in `AGENTS.md`.
+
+`agentkit init` without a bundle or `--with` stays core only. To preview the curated CLI set, run `agentkit list` and `agentkit init --environment cloud --bundle codex-cloud --dry-run`. The bundle contains OpenSpec, Graphify, CodeGraph, RTK, Context Mode, and Playwright. Security scanning is optional: use `--security-scan` to select Semgrep, Gitleaks, and Trivy together, or choose individual scanners with `--with`. Superpowers is available separately with `--with superpowers`; AgentKit records it as selected and shows the provider-plugin install steps without installing it. Skill/plugin setup and browser downloads can require separate manual steps. Memora is separately selectable with `--with memora`; its endpoint and token must already be configured outside AgentKit.
+
 ### Option 2: Build from Source
 
 Building from source requires **Go 1.22+**. Target machines running the compiled binary do not need Go installed.
@@ -176,7 +187,7 @@ Get-FileHash .\agentkit-windows-amd64.exe -Algorithm SHA256
 ## Command Reference
 
 ```text
-agentkit init [--provider all|codex,claude,antigravity] [--profile minimal|standard] [--target DIR] [--dry-run] [--lock] [--detect]
+agentkit init [--environment local|cloud] [--provider all|codex,claude,antigravity] [--profile minimal|standard] [--target DIR] [--dry-run] [--lock] [--detect] [--bundle codex-cloud | --with COMPONENTS] [--security-scan] [--yes]
 agentkit update [--target DIR] [--dry-run] [--yes] [--backup]
 agentkit diff [--target DIR] [--strict] [--json]
 agentkit doctor [--target DIR] [--strict] [--json]
@@ -188,12 +199,12 @@ agentkit help [command]
 
 | Command | Description |
 |---|---|
-| `init` | Installs `AGENTS.md`, provider entry points, profile-scoped skills, and `agentkit.json`. Existing files are skipped and never overwritten (warns if an existing `agentkit.json` omits newly requested providers). Use `--detect` to append observed stack manifests/commands to a newly created `AGENTS.md`. |
+| `init` | Installs `AGENTS.md`, provider entry points, profile-scoped skills, and `agentkit.json`. Optional `--with COMPONENTS` or `--bundle codex-cloud` selects CLIs. Local mode installs supported CLIs; cloud mode generates a setup script instead. `--dry-run` previews changes. Existing environment profiles and locks require `--yes` and are backed up before update. Verified CLI versions are recorded in `agentkit.lock.json`. |
 | `update` | Adds missing managed files and optionally replaces modified files when `--yes` is passed (writes a `.bak` backup by default and preserves detected command blocks). Fails fast on invalid `agentkit.json` and bumps `agentkit.json`'s `agentkit` version on `--yes`. |
 | `diff` | Compares managed files in the target project against the embedded templates and skills (`OK`, `MODIFIED`, `MISSING`). Fails fast on invalid `agentkit.json`. |
-| `doctor` | Checks runtime details, optional `git` and provider CLIs, detected project stacks, Memora environment status (without printing values), JSON/schema validity of `agentkit.json` and `agentkit.lock.json`, broken `AGENTS.md` core references, `.agents/skills` vs `.claude/skills` parity, and leftover `*.bak` backup files. |
-| `status` | Reports presence of AgentKit files based on `agentkit.json` (or all default paths if no manifest is found). |
-| `list` | Lists available profiles, providers, and skills per profile. |
+| `doctor` | Checks runtime details, optional `git` and provider CLIs, selected component readiness per environment, detected project stacks, Memora environment status (without printing values), manifest/lock validity, and setup drift. |
+| `status` | Reports AgentKit files and selected component readiness by environment, including versions and setup prerequisites. |
+| `list` | Lists profiles, providers, component OS/provider support, and prerequisites. |
 | `version` | Prints the binary version. |
 
 ### Examples
@@ -204,6 +215,12 @@ agentkit help [command]
 
 # Initialize a standard setup with detected project commands and an optional lockfile stub
 ./agentkit init --provider antigravity --profile standard --detect --lock
+
+# Preview only selected optional CLI installs and project changes
+./agentkit init --environment cloud --bundle codex-cloud --dry-run
+
+# Install only selected CLIs; no bundle means the normal core-only setup
+./agentkit init --with openspec,graphify,playwright
 
 # Preview managed-file updates after upgrading the AgentKit binary
 ./agentkit update --target . --dry-run
@@ -226,6 +243,10 @@ agentkit help [command]
 | `0` | Success (or no issues reported under `--strict`). |
 | `1` | Runtime error, or issues/drift detected under `--strict`. |
 | `2` | Invalid arguments, flags, profile, provider, or missing `--target` directory. |
+
+### Optional CLI installs
+
+The `codex-cloud` bundle selects OpenSpec, Graphify, CodeGraph, RTK, Context Mode, and Playwright. Security scanners are not part of that bundle; opt in with `--security-scan` or choose them with `--with`. Cloud mode generates a Codex setup script and does not install those tools on the local computer. AgentKit does not install package managers. CodeGraph provider setup and indexing are described in the [integrations guide](docs/integrations.md). For an existing cloud profile, AgentKit preserves your install script. Generate a fresh script in a separate directory and review the new install and version recording steps before merging them. Some selected tools need separate provider skill/plugin setup or browser downloads; `agentkit list` shows prerequisites. Memora stays separate and is never in the bundle. For Memora, configure `MEMORA_URL` and `MEMORA_TOKEN` in the shell, OS credential store, or provider settings outside the project. AgentKit checks only whether both values are present, does not print or store them, and does not test them against the service. Existing project files are not replaced. Adding or changing an existing environment profile or lock requires `--yes` and creates a backup.
 
 ---
 
@@ -306,7 +327,7 @@ go test -v ./...
 
 ## Documentation
 
-Upstream tools and skills such as Superpowers, Addy Agent Skills, Graphify, RTK, Context Mode, Ponytail, Anti-Slop, OpenSpec, and Memora are **not vendored** in this repository. See the following guides for role boundaries and setup details:
+Upstream tools and skills such as Superpowers, Addy Agent Skills, Graphify, CodeGraph, RTK, Context Mode, Ponytail, Anti-Slop, OpenSpec, and Memora are **not vendored** in this repository. See the following guides for role boundaries and setup details:
 
 - [docs/integrations.md](docs/integrations.md) — responsibility map and recommended setup order for optional integrations
 - [docs/security.md](docs/security.md) — credential handling, memory governance, and parallel agent isolation

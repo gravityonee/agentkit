@@ -271,6 +271,383 @@ func TestInitValidationErrors(t *testing.T) {
 	}
 }
 
+func TestInitEnvironmentSelectionAndProviderValidation(t *testing.T) {
+	localDir := t.TempDir()
+	code, out, errOut := captureOutput(t, func() int {
+		return run([]string{"init", "--environment", "local", "--target", localDir, "--dry-run"})
+	})
+	if code != 0 || !strings.Contains(out, "environment=local") {
+		t.Fatalf("expected local environment dry-run, code=%d out=%s err=%s", code, out, errOut)
+	}
+	assertFileMissing(t, filepath.Join(localDir, "agentkit.json"))
+
+	cloudDir := t.TempDir()
+	code, out, errOut = captureOutput(t, func() int {
+		return run([]string{"init", "--environment", "cloud", "--target", cloudDir, "--dry-run"})
+	})
+	if code != 0 || !strings.Contains(out, "providers=codex") || !strings.Contains(out, "environment=cloud") {
+		t.Fatalf("expected cloud to select Codex, code=%d out=%s err=%s", code, out, errOut)
+	}
+	assertFileMissing(t, filepath.Join(cloudDir, "agentkit.json"))
+
+	invalidDir := t.TempDir()
+	code, _, errOut = captureOutput(t, func() int {
+		return run([]string{"init", "--environment", "moon", "--target", invalidDir, "--dry-run"})
+	})
+	if code != 2 || !strings.Contains(errOut, "environment must be local or cloud") {
+		t.Fatalf("expected invalid environment error, code=%d err=%s", code, errOut)
+	}
+	assertFileMissing(t, filepath.Join(invalidDir, "agentkit.json"))
+
+	code, _, errOut = captureOutput(t, func() int {
+		return run([]string{"init", "--environment", "cloud", "--provider", "claude", "--target", invalidDir, "--dry-run"})
+	})
+	if code != 2 || !strings.Contains(errOut, "only Codex") {
+		t.Fatalf("expected cloud provider mismatch error, code=%d err=%s", code, errOut)
+	}
+}
+
+func TestInitEnvironmentProfilesShareCoreRules(t *testing.T) {
+	localDir := t.TempDir()
+	code, _, errOut := captureOutput(t, func() int {
+		return run([]string{"init", "--environment", "local", "--provider", "claude", "--target", localDir})
+	})
+	if code != 0 {
+		t.Fatalf("local init failed: code=%d err=%s", code, errOut)
+	}
+
+	cloudDir := t.TempDir()
+	code, _, errOut = captureOutput(t, func() int {
+		return run([]string{"init", "--environment", "cloud", "--target", cloudDir})
+	})
+	if code != 0 {
+		t.Fatalf("cloud init failed: code=%d err=%s", code, errOut)
+	}
+
+	readConfig := func(dir string) projectConfig {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(dir, "agentkit.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg projectConfig
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	localCfg, cloudCfg := readConfig(localDir), readConfig(cloudDir)
+	if strings.Join(localCfg.Rules, ",") != strings.Join(cloudCfg.Rules, ",") {
+		t.Fatalf("expected shared core rules, local=%v cloud=%v", localCfg.Rules, cloudCfg.Rules)
+	}
+	if strings.Join(localCfg.Environments["local"].Providers, ",") != "claude" {
+		t.Fatalf("unexpected local profile: %+v", localCfg.Environments["local"])
+	}
+	if cloudCfg.Environments["cloud"].Provider != "codex-cloud" || len(cloudCfg.Environments["cloud"].Components) != 0 {
+		t.Fatalf("unexpected cloud profile: %+v", cloudCfg.Environments["cloud"])
+	}
+	assertFileExists(t, filepath.Join(localDir, "CLAUDE.md"))
+	assertFileExists(t, filepath.Join(cloudDir, "AGENTS.md"))
+}
+
+func TestCuratedComponentCatalogAndSupportMatrix(t *testing.T) {
+	selected, err := parseComponents("", "codex-cloud")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"openspec", "graphify", "codegraph", "rtk", "context-mode", "playwright"}
+	if !sameNames(selected, want) || len(selected) != len(want) {
+		t.Fatalf("codex-cloud bundle = %v, want %v", selected, want)
+	}
+	if contains(selected, "memora") {
+		t.Fatal("Memora must remain outside the curated bundle")
+	}
+	if contains(selected, "superpowers") {
+		t.Fatal("Superpowers must remain opt-in because it overlaps the curated workflow set")
+	}
+	for _, scanner := range securityScanComponents {
+		if contains(selected, scanner) {
+			t.Errorf("security scanner %q must be opt-in", scanner)
+		}
+	}
+	optIn, err := parseComponents("superpowers", "")
+	if err != nil || len(optIn) != 1 || optIn[0] != "superpowers" {
+		t.Fatalf("Superpowers should remain selectable as an opt-in component: %v, %v", optIn, err)
+	}
+	if got := installComponent("superpowers", true, []string{"codex"}); got.Status != "not_configured" {
+		t.Fatalf("Superpowers must report provider-plugin setup separately: %+v", got)
+	}
+	for _, name := range selected {
+		c, ok := componentCatalog[name]
+		if !ok || c.manager == "" || len(c.operatingSystems) == 0 || len(c.providers) == 0 || c.prerequisite == "" {
+			t.Errorf("component %q lacks install/support/prerequisite metadata: %+v", name, c)
+		}
+		for _, osName := range c.operatingSystems {
+			if !componentSupported(c, osName, "codex") {
+				t.Errorf("component %q lists OS %q but does not support Codex", name, osName)
+			}
+		}
+	}
+	if componentSupported(componentCatalog["graphify"], "windows", "claude") {
+		t.Fatal("Graphify CLI must not imply a Claude integration recipe")
+	}
+	if componentSupportedByAny(componentCatalog["graphify"], "windows", []string{"claude", "antigravity"}) {
+		t.Fatal("Graphify must remain unsupported when no selected provider has an integration recipe")
+	}
+	if got := installComponent("graphify", true, []string{"claude"}); got.Status != "unsupported" {
+		t.Fatalf("provider-incompatible component should not be planned for install: %+v", got)
+	}
+	for goos, want := range map[string]string{"windows": "winget", "linux": "brew", "darwin": "brew"} {
+		if got := componentManagerForOS(componentCatalog["trivy"], goos); got != want {
+			t.Errorf("Trivy manager on %s = %q, want %q", goos, got, want)
+		}
+	}
+}
+
+func TestCloudInstallScriptIsDeterministicAndSelectionScoped(t *testing.T) {
+	selected := []string{"openspec", "graphify", "codegraph", "trivy"}
+	first := cloudInstallScript(selected)
+	second := cloudInstallScript(selected)
+	if !bytes.Equal(first, second) {
+		t.Fatal("generated cloud script is not deterministic")
+	}
+	text := string(first)
+	for _, want := range []string{"@fission-ai/openspec@latest", "uv tool install graphifyy", "@colbymchenry/codegraph@latest", "Install trivy with the supported package manager", "tools[\"openspec\"]", "tools[\"codegraph\"] = subprocess.check_output([\"codegraph\", \"--version\"]", "agentkit.lock.json"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("generated script missing %q:\n%s", want, text)
+		}
+	}
+	for _, absent := range []string{"playwright-cli", "semgrep", "gitleaks", "context-mode"} {
+		if strings.Contains(text, absent) {
+			t.Errorf("generated script included unselected component %q:\n%s", absent, text)
+		}
+	}
+}
+
+func TestCloudInitGeneratesScriptWithoutInstallingOnLocalHost(t *testing.T) {
+	target := t.TempDir()
+	managerPath := t.TempDir()
+	t.Setenv("PATH", managerPath)
+	code, out, errOut := captureOutput(t, func() int {
+		return run([]string{"init", "--environment", "cloud", "--with", "openspec,graphify,trivy", "--target", target})
+	})
+	if code != 0 {
+		t.Fatalf("cloud init failed: code=%d stderr=%s out=%s", code, errOut, out)
+	}
+	if strings.Contains(out, "WOULD RUN:") {
+		t.Fatalf("cloud init must not run or plan local installers:\n%s", out)
+	}
+	scriptPath := filepath.Join(target, ".agentkit", "codex-cloud", "install.sh")
+	script, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatalf("expected generated cloud script: %v", err)
+	}
+	if !strings.Contains(string(script), "@fission-ai/openspec@latest") || !strings.Contains(string(script), "uv tool install graphifyy") {
+		t.Fatalf("generated cloud script does not match selected components:\n%s", script)
+	}
+}
+
+func TestInitCanAddCloudProfileWithoutLosingLocalProfile(t *testing.T) {
+	target := t.TempDir()
+	code, _, errOut := captureOutput(t, func() int {
+		return run([]string{"init", "--environment", "local", "--provider", "codex", "--profile", "minimal", "--target", target})
+	})
+	if code != 0 {
+		t.Fatalf("local init failed: code=%d stderr=%s", code, errOut)
+	}
+	code, out, errOut := captureOutput(t, func() int {
+		return run([]string{"init", "--environment", "cloud", "--with", "openspec,graphify", "--target", target, "--dry-run"})
+	})
+	if code != 0 || !strings.Contains(out, "WOULD UPDATE: agentkit.json environment profile cloud") {
+		t.Fatalf("expected cloud profile preview, code=%d stderr=%s out=%s", code, errOut, out)
+	}
+	code, _, errOut = captureOutput(t, func() int {
+		return run([]string{"init", "--environment", "cloud", "--with", "openspec,graphify", "--target", target, "--yes"})
+	})
+	if code != 0 {
+		t.Fatalf("approved cloud profile init failed: code=%d stderr=%s", code, errOut)
+	}
+	cfg, state, err := loadProjectManifest(target)
+	if err != nil || state != "found" {
+		t.Fatalf("manifest failed to load: state=%s err=%v", state, err)
+	}
+	if _, ok := cfg.Environments["local"]; !ok {
+		t.Fatalf("local profile was lost: %+v", cfg.Environments)
+	}
+	if cfg.Environments["cloud"].Provider != "codex-cloud" || !sameNames(cfg.Environments["cloud"].Components, []string{"openspec", "graphify"}) {
+		t.Fatalf("cloud profile was not recorded: %+v", cfg.Environments["cloud"])
+	}
+	if _, err := os.Stat(filepath.Join(target, "agentkit.json.bak")); err != nil {
+		t.Fatalf("expected a manifest backup after approved update: %v", err)
+	}
+	code, out, errOut = captureOutput(t, func() int {
+		return run([]string{"init", "--environment", "cloud", "--with", "openspec,graphify", "--target", target})
+	})
+	if code != 0 || !strings.Contains(out, "Nothing changed.") {
+		t.Fatalf("repeat cloud init should be idempotent without approval: code=%d stderr=%s out=%s", code, errOut, out)
+	}
+}
+
+func TestComponentDryRunPlansWithoutWritingOrRequiringManagers(t *testing.T) {
+	dir := t.TempDir()
+	code, out, errOut := captureOutput(t, func() int {
+		return run([]string{"init", "--environment", "cloud", "--bundle", "codex-cloud", "--target", dir, "--dry-run"})
+	})
+	if code != 0 {
+		t.Fatalf("dry-run failed: code=%d stderr=%s out=%s", code, errOut, out)
+	}
+	for _, name := range []string{"openspec", "graphify", "codegraph", "rtk", "context-mode", "playwright"} {
+		if !strings.Contains(out, name) {
+			t.Errorf("dry-run did not list selected component %q:\n%s", name, out)
+		}
+	}
+	for _, name := range securityScanComponents {
+		if strings.Contains(out, "COMPONENT "+name) {
+			t.Errorf("curated bundle unexpectedly selected security scanner %q:\n%s", name, out)
+		}
+	}
+	for _, name := range []string{"agentkit.json", "AGENTS.md", "agentkit.lock.json", filepath.Join(".agentkit", "codex-cloud", "install.sh")} {
+		assertFileMissing(t, filepath.Join(dir, name))
+	}
+}
+
+func TestSecurityScanFlagSelectsOnlyOptionalScannerSet(t *testing.T) {
+	dir := t.TempDir()
+	code, out, errOut := captureOutput(t, func() int {
+		return run([]string{"init", "--environment", "cloud", "--security-scan", "--target", dir, "--dry-run"})
+	})
+	if code != 0 {
+		t.Fatalf("security scan dry-run failed: code=%d stderr=%s out=%s", code, errOut, out)
+	}
+	for _, name := range securityScanComponents {
+		if !strings.Contains(out, "COMPONENT "+name) {
+			t.Errorf("--security-scan did not select %q:\n%s", name, out)
+		}
+	}
+	if strings.Contains(out, "COMPONENT openspec") {
+		t.Fatalf("--security-scan alone should not select the workflow bundle:\n%s", out)
+	}
+	assertFileMissing(t, filepath.Join(dir, "agentkit.json"))
+	code, _, errOut = captureOutput(t, func() int {
+		return run([]string{"init", "--environment", "cloud", "--security-scan", "--target", dir})
+	})
+	if code != 0 {
+		t.Fatalf("security scan setup failed: code=%d stderr=%s", code, errOut)
+	}
+	cfg, state, err := loadProjectManifest(dir)
+	if err != nil || state != "found" || !sameNames(cfg.Environments["cloud"].Components, securityScanComponents) {
+		t.Fatalf("security scanner selection was not recorded: state=%s cfg=%+v err=%v", state, cfg, err)
+	}
+}
+
+func TestStatusReportsComponentStatePerEnvironment(t *testing.T) {
+	dir := t.TempDir()
+	manifest := `{"schema_version":1,"agentkit":"test","profile":"minimal","providers":["codex"],"environments":{"local":{"providers":["antigravity"],"components":["graphify"]},"cloud":{"provider":"codex-cloud","components":["trivy"]}}}`
+	if err := os.WriteFile(filepath.Join(dir, "agentkit.json"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := captureOutput(t, func() int {
+		return run([]string{"status", "--target", dir, "--json", "--strict"})
+	})
+	if code != 1 {
+		t.Fatalf("strict status should fail for unsupported/unconfigured components; code=%d stderr=%s out=%s", code, errOut, out)
+	}
+	var report struct {
+		Components []componentState   `json:"components"`
+		CodexCloud cloudArtifactState `json:"codex_cloud"`
+	}
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatalf("invalid JSON status: %v\n%s", err, out)
+	}
+	if len(report.Components) != 2 {
+		t.Fatalf("expected 2 environment component rows, got %+v", report.Components)
+	}
+	if report.Components[0].Environment != "local" || report.Components[0].Status != "unsupported" {
+		t.Errorf("expected local Graphify unsupported for Antigravity, got %+v", report.Components[0])
+	}
+	if report.Components[1].Environment != "cloud" || report.Components[1].Status != "not_configured" {
+		t.Errorf("expected cloud Trivy setup to be not_configured, got %+v", report.Components[1])
+	}
+	if report.CodexCloud.Status != "missing" || report.CodexCloud.Publication != "unverified" {
+		t.Errorf("expected missing artifact and unverified publication, got %+v", report.CodexCloud)
+	}
+	doctorCode, doctorOut, doctorErr := captureOutput(t, func() int {
+		return run([]string{"doctor", "--target", dir, "--json"})
+	})
+	if doctorCode != 0 || doctorErr != "" {
+		t.Fatalf("doctor JSON failed: code=%d stderr=%s out=%s", doctorCode, doctorErr, doctorOut)
+	}
+	var doctorReport struct {
+		Components []componentState   `json:"components"`
+		CodexCloud cloudArtifactState `json:"codex_cloud"`
+	}
+	if err := json.Unmarshal([]byte(doctorOut), &doctorReport); err != nil {
+		t.Fatalf("doctor returned invalid JSON: %v", err)
+	}
+	if doctorReport.CodexCloud.Publication != "unverified" || len(doctorReport.Components) != 2 || doctorReport.Components[0].Environment != "local" || doctorReport.Components[1].Environment != "cloud" {
+		t.Fatalf("doctor did not report environment component states and unverified publication: %+v", doctorReport)
+	}
+}
+
+func TestMemoraReadinessNeverPrintsCredentialValues(t *testing.T) {
+	const endpoint = "https://memora.example.invalid/private"
+	const token = "memora-test-token-must-not-appear"
+	t.Setenv("MEMORA_URL", endpoint)
+	t.Setenv("MEMORA_TOKEN", token)
+	ready := componentStatesFor([]string{"memora"}, "local", []string{"codex"})
+	if len(ready) != 1 || ready[0].Status != "ready" {
+		t.Fatalf("expected Memora configured when both env vars exist, got %+v", ready)
+	}
+	encoded, err := json.Marshal(ready)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), endpoint) || strings.Contains(string(encoded), token) {
+		t.Fatalf("Memora state exposed credential values: %s", encoded)
+	}
+	t.Setenv("MEMORA_TOKEN", "")
+	partial := componentStatesFor([]string{"memora"}, "local", []string{"codex"})
+	if len(partial) != 1 || partial[0].Status != "not_configured" {
+		t.Fatalf("expected partial Memora setup to be not_configured, got %+v", partial)
+	}
+}
+
+func TestSharedSecurityPolicyAndProviderReferences(t *testing.T) {
+	core, err := kit.ReadFile("templates/AGENTS.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	minimal, err := kit.ReadFile("templates/AGENTS.minimal.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	security, err := os.ReadFile("docs/security.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{"standard": string(core), "minimal": string(minimal), "security guide": string(security)} {
+		for _, required := range []string{"Semgrep", "Gitleaks", "Trivy", "documentation-only", "severity", "scanner", "reason"} {
+			if !strings.Contains(strings.ToLower(content), strings.ToLower(required)) {
+				t.Errorf("%s security policy is missing %q", name, required)
+			}
+		}
+	}
+	for _, required := range []string{"false positive", "timed out", "Block completion"} {
+		if !strings.Contains(strings.ToLower(string(security)), strings.ToLower(required)) {
+			t.Errorf("security guide fixture outcomes are missing %q", required)
+		}
+	}
+	for _, name := range []string{"templates/CLAUDE.md", "templates/antigravity-rule.md"} {
+		content, err := kit.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(content), "AGENTS.md") {
+			t.Errorf("provider entrypoint %s does not reference shared AGENTS.md policy", name)
+		}
+	}
+}
+
 func TestDoctorPartialMemoraAndInvalidManifest(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "agentkit.json"), []byte("{not-json"), 0o644); err != nil {
@@ -416,6 +793,43 @@ func TestDoctorDeepManifestValidationAndCustomEnv(t *testing.T) {
 	for _, want := range []string{"schema_version must be positive", `unknown profile "bogus"`, `unknown provider "unknown"`} {
 		if !strings.Contains(out, want) {
 			t.Errorf("expected doctor output to contain %q, got:\n%s", want, out)
+		}
+	}
+}
+
+func TestValidateProjectManifestEnvironmentProfiles(t *testing.T) {
+	legacy := &projectConfig{SchemaVersion: 1, Profile: "standard", Providers: []string{"codex"}}
+	if errs := validateProjectManifest(legacy); len(errs) != 0 {
+		t.Fatalf("legacy manifest should remain valid, got %v", errs)
+	}
+
+	configured := &projectConfig{
+		SchemaVersion: 1,
+		Profile:       "standard",
+		Providers:     []string{"codex"},
+		Environments: map[string]environmentProfile{
+			"local": {Providers: []string{"claude", "codex"}, Components: []string{"openspec", "memora"}},
+			"cloud": {Provider: "codex-cloud", Components: []string{"graphify", "playwright"}},
+		},
+	}
+	if errs := validateProjectManifest(configured); len(errs) != 0 {
+		t.Fatalf("valid environment profiles rejected: %v", errs)
+	}
+
+	invalid := &projectConfig{
+		SchemaVersion: 1,
+		Profile:       "standard",
+		Providers:     []string{"codex"},
+		Environments: map[string]environmentProfile{
+			"edge":  {Providers: []string{"codex"}},
+			"local": {Providers: []string{"unknown"}, Components: []string{"not-a-component"}},
+			"cloud": {Provider: "other-cloud"},
+		},
+	}
+	errs := strings.Join(validateProjectManifest(invalid), "\n")
+	for _, want := range []string{"unknown environment", "unknown local provider", "invalid local components", "unknown cloud provider"} {
+		if !strings.Contains(errs, want) {
+			t.Errorf("expected validation error %q, got:\n%s", want, errs)
 		}
 	}
 }

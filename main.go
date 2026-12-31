@@ -43,6 +43,19 @@ func run(args []string) int {
 		return 0
 	case "list":
 		fmt.Println("Profiles: minimal, standard")
+		fmt.Println("Bundles: codex-cloud (OpenSpec, Graphify, CodeGraph, RTK, Context Mode, Playwright)")
+		fmt.Println("Environments: local, cloud (Codex Cloud)")
+		fmt.Printf("Optional components on %s:\n", runtime.GOOS)
+		for _, name := range []string{"openspec", "graphify", "codegraph", "rtk", "context-mode", "playwright", "semgrep", "gitleaks", "trivy", "superpowers", "memora"} {
+			c := componentCatalog[name]
+			status := "supported"
+			if !componentSupported(c, runtime.GOOS, "codex") {
+				status = "unsupported for this OS/provider"
+			}
+			fmt.Printf("  %-13s %-28s providers: %s; prerequisites: %s\n", name, status, strings.Join(c.providers, ","), c.prerequisite)
+		}
+		fmt.Println("Optional security scans: --security-scan (Semgrep, Gitleaks, Trivy) or choose individual scanners with --with.")
+		fmt.Println("Skill and provider integration steps are separate; Memora is not in the bundle.")
 		fmt.Println("Providers: codex, claude, antigravity (or all)")
 		fmt.Println("Skills (minimal): " + strings.Join(profileSkills["minimal"], ", "))
 		fmt.Println("Skills (standard): " + strings.Join(profileSkills["standard"], ", "))
@@ -68,7 +81,7 @@ func usage() {
 	fmt.Println(`AgentKit — portable project setup for AI coding agents
 
 Usage:
-  agentkit init [--provider all|codex,claude,antigravity] [--profile minimal|standard] [--target DIR] [--dry-run] [--lock] [--detect]
+  agentkit init [--environment local|cloud] [--provider all|codex,claude,antigravity] [--profile minimal|standard] [--target DIR] [--dry-run] [--lock] [--detect] [--bundle codex-cloud | --with COMPONENTS] [--security-scan]
   agentkit update [--target DIR] [--dry-run] [--yes] [--backup]
   agentkit diff [--target DIR] [--strict] [--json]
   agentkit doctor [--target DIR] [--strict] [--json]
@@ -87,6 +100,11 @@ func initProject(args []string) int {
 	dryRun := flags.Bool("dry-run", false, "show planned files without writing")
 	withLock := flags.Bool("lock", false, "create agentkit.lock.json stub for manual upstream tool pins")
 	withDetect := flags.Bool("detect", false, "append observed stack manifests/commands to newly created AGENTS.md")
+	withComponents := flags.String("with", "", "install selected optional CLI components")
+	bundle := flags.String("bundle", "", "install a named optional component bundle")
+	securityScan := flags.Bool("security-scan", false, "also select Semgrep, Gitleaks, and Trivy")
+	approve := flags.Bool("yes", false, "approve updating an existing environment profile or lock entry")
+	environment := flags.String("environment", "", "select local or cloud (Codex Cloud) environment profile")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -106,6 +124,32 @@ func initProject(args []string) int {
 		fmt.Fprintln(os.Stderr, "Error:", err)
 		return 2
 	}
+	envName := strings.ToLower(strings.TrimSpace(*environment))
+	if envName != "" && envName != "local" && envName != "cloud" {
+		fmt.Fprintln(os.Stderr, "Error: environment must be local or cloud (Codex Cloud)")
+		return 2
+	}
+	if envName == "cloud" {
+		providerExplicit := false
+		flags.Visit(func(f *flag.Flag) {
+			if f.Name == "provider" {
+				providerExplicit = true
+			}
+		})
+		if providerExplicit && (len(selected) != 1 || selected[0] != "codex") {
+			fmt.Fprintln(os.Stderr, "Error: cloud environment currently supports only Codex; omit --provider or use --provider codex")
+			return 2
+		}
+		selected = []string{"codex"}
+	}
+	components, err := parseComponents(*withComponents, *bundle)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		return 2
+	}
+	if *securityScan {
+		components = mergeComponentNames(components, securityScanComponents)
+	}
 	target, err := filepath.Abs(*targetArg)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "Error:", err)
@@ -116,11 +160,115 @@ func initProject(args []string) int {
 		fmt.Fprintf(os.Stderr, "Error: target directory does not exist or is not a directory: %s\n", target)
 		return 2
 	}
+	if envName != "" {
+		if cfg, state, _ := loadProjectManifest(target); state == "found" && cfg != nil {
+			wanted := environmentProfile{Providers: append([]string(nil), selected...), Components: append([]string(nil), components...)}
+			if envName == "cloud" {
+				wanted = environmentProfile{Provider: "codex-cloud", Components: append([]string(nil), components...)}
+			}
+			current, exists := cfg.Environments[envName]
+			if (!exists || !sameEnvironmentProfile(current, wanted)) && !*dryRun && !*approve {
+				fmt.Fprintf(os.Stderr, "Error: adding or changing the %s environment profile changes existing agentkit.json; preview with --dry-run, then rerun with --yes to approve and back up the change.\n", envName)
+				return 1
+			}
+		} else if state == "invalid" || state == "unreadable" {
+			fmt.Fprintln(os.Stderr, "Error: existing agentkit.json must be repaired before configuring an environment profile.")
+			return 1
+		}
+	}
+	if len(components) > 0 {
+		if cfg, state, _ := loadProjectManifest(target); state == "found" && cfg != nil {
+			existingComponents := cfg.Components
+			if envName != "" {
+				profile := cfg.Environments[envName]
+				existingComponents = profile.Components
+			}
+			if envName == "" && !sameNames(existingComponents, components) {
+				fmt.Fprintln(os.Stderr, "Error: existing agentkit.json has a different component selection; review and update it manually before installing components.")
+				return 1
+			}
+		} else if state == "invalid" || state == "unreadable" {
+			fmt.Fprintln(os.Stderr, "Error: existing agentkit.json must be repaired before installing optional components.")
+			return 1
+		}
+		lockPath := filepath.Join(target, "agentkit.lock.json")
+		if data, err := os.ReadFile(lockPath); err == nil {
+			var lock struct {
+				Tools map[string]*string `json:"tools"`
+			}
+			if json.Unmarshal(data, &lock) != nil {
+				fmt.Fprintln(os.Stderr, "Error: existing agentkit.lock.json is invalid; repair it before installing optional components.")
+				return 1
+			}
+			lockNeedsApproval := false
+			for _, name := range components {
+				if name == "memora" {
+					continue
+				}
+				if envName == "cloud" || componentCatalog[name].manager == "manual" {
+					continue
+				}
+				if lock.Tools[name] == nil || strings.TrimSpace(*lock.Tools[name]) == "" {
+					if _, executableErr := exec.LookPath(componentCatalog[name].executable); executableErr != nil && commandAvailable(componentManager(componentCatalog[name])) {
+						lockNeedsApproval = true
+					}
+					continue
+				}
+				observed := installedComponentVersion(componentCatalog[name])
+				if observed == "" {
+					if _, executableErr := exec.LookPath(componentCatalog[name].executable); executableErr != nil && commandAvailable(componentManager(componentCatalog[name])) {
+						lockNeedsApproval = true
+					}
+				} else if observed != strings.TrimSpace(*lock.Tools[name]) {
+					lockNeedsApproval = true
+				}
+			}
+			if lockNeedsApproval && !*approve && !*dryRun {
+				fmt.Fprintln(os.Stderr, "Error: updating existing agentkit.lock.json requires explicit approval; preview with --dry-run, then rerun with --yes.")
+				return 1
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return reportErr(err)
+		}
+	}
 	var stacks []detectedStack
 	if *withDetect {
 		stacks = detectProjectStacks(target)
 	}
-	fmt.Printf("AgentKit init -> %s | profile=%s | providers=%s\n", target, *profile, strings.Join(selected, ","))
+	fmt.Printf("AgentKit init -> %s | profile=%s | providers=%s", target, *profile, strings.Join(selected, ","))
+	if envName != "" {
+		fmt.Printf(" | environment=%s", envName)
+	}
+	fmt.Println()
+	componentResults := make([]componentState, 0, len(components))
+	componentFailures := 0
+	for _, name := range components {
+		var state componentState
+		if envName == "cloud" {
+			c := componentCatalog[name]
+			if !componentSupported(c, "linux", "codex") {
+				state = componentState{Name: name, Status: "unsupported", Detail: "no Codex Cloud Linux recipe; " + c.prerequisite}
+			} else if c.manager == "manual" {
+				state = componentState{Name: name, Status: "not_configured", Detail: "separate Codex Cloud setup required; " + c.prerequisite}
+			} else {
+				state = componentState{Name: name, Status: "planned", Detail: "included in generated Codex Cloud install script; not installed on this computer"}
+			}
+		} else {
+			state = installComponent(name, *dryRun, selected)
+		}
+		componentResults = append(componentResults, state)
+		fmt.Printf("COMPONENT %-10s %s", name, strings.ToUpper(state.Status))
+		if state.Version != "" {
+			fmt.Printf(" (%s)", state.Version)
+		}
+		if state.Detail != "" {
+			fmt.Printf(" — %s", state.Detail)
+		}
+		fmt.Println()
+		if state.Status == "failed" || state.Status == "unsupported" {
+			componentFailures++
+		}
+	}
 	writes := 0
 	for _, mf := range desiredManagedFiles(*profile, selected) {
 		content, err := kit.ReadFile(mf.source)
@@ -148,7 +296,16 @@ func initProject(args []string) int {
 	if err := json.Unmarshal(profileBytes, &profileData); err != nil {
 		return reportErr(err)
 	}
-	config := projectConfig{SchemaVersion: 1, AgentKit: version, Profile: *profile, Providers: selected, Rules: profileData.Rules}
+	config := projectConfig{SchemaVersion: 1, AgentKit: version, Profile: *profile, Providers: selected, Rules: profileData.Rules, Components: components}
+	if envName != "" {
+		config.Components = nil
+		config.Environments = map[string]environmentProfile{}
+		if envName == "local" {
+			config.Environments["local"] = environmentProfile{Providers: append([]string(nil), selected...), Components: components}
+		} else {
+			config.Environments["cloud"] = environmentProfile{Provider: "codex-cloud", Components: components}
+		}
+	}
 	config.Memory.Provider, config.Memory.Enabled, config.Memory.EndpointEnv, config.Memory.TokenEnv = "memora", false, "MEMORA_URL", "MEMORA_TOKEN"
 	config.ParallelWork.RequiresHostDispatch, config.ParallelWork.Isolation, config.ParallelWork.FileOwnershipRequired = true, "git-worktree", true
 	configBytes, err := json.MarshalIndent(config, "", "  ")
@@ -156,19 +313,130 @@ func initProject(args []string) int {
 		return reportErr(err)
 	}
 	configBytes = append(configBytes, '\n')
-	created, err := writeIfMissing(filepath.Join(target, "agentkit.json"), configBytes, *dryRun)
-	if err != nil {
-		return reportErr(err)
+	manifestPath := filepath.Join(target, "agentkit.json")
+	created := false
+	if envName != "" {
+		if existing, state, _ := loadProjectManifest(target); state == "found" && existing != nil {
+			updated := *existing
+			if updated.Environments == nil {
+				updated.Environments = map[string]environmentProfile{}
+			}
+			wanted := environmentProfile{Providers: append([]string(nil), selected...), Components: append([]string(nil), components...)}
+			if envName == "cloud" {
+				wanted = environmentProfile{Provider: "codex-cloud", Components: append([]string(nil), components...)}
+			}
+			if !sameEnvironmentProfile(updated.Environments[envName], wanted) {
+				updated.Environments[envName] = wanted
+				merged, err := json.MarshalIndent(updated, "", "  ")
+				if err != nil {
+					return reportErr(err)
+				}
+				merged = append(merged, '\n')
+				if *dryRun {
+					fmt.Println("WOULD BACKUP:", manifestPath+".bak")
+					fmt.Printf("WOULD UPDATE: agentkit.json environment profile %s\n", envName)
+				} else {
+					backupPath, err := backupAndWrite(manifestPath, merged)
+					if err != nil {
+						return reportErr(err)
+					}
+					fmt.Printf("UPDATED: agentkit.json environment profile %s (backup: %s)\n", envName, filepath.Base(backupPath))
+					writes++
+				}
+			} else {
+				fmt.Println("SKIP unchanged environment profile:", envName)
+			}
+		} else {
+			created, err = writeIfMissing(manifestPath, configBytes, *dryRun)
+			if err != nil {
+				return reportErr(err)
+			}
+			if created {
+				writes++
+			}
+		}
+	} else {
+		created, err = writeIfMissing(manifestPath, configBytes, *dryRun)
+		if err != nil {
+			return reportErr(err)
+		}
+		if created {
+			writes++
+		}
 	}
-	if created {
-		writes++
-	}
-	if *withLock {
+	if *withLock || len(components) > 0 {
 		lockBytes, err := defaultLockFileContent()
 		if err != nil {
 			return reportErr(err)
 		}
-		created, err := writeIfMissing(filepath.Join(target, "agentkit.lock.json"), lockBytes, *dryRun)
+		lockPath := filepath.Join(target, "agentkit.lock.json")
+		if existing, readErr := os.ReadFile(lockPath); readErr == nil {
+			lockBytes = existing
+		} else if !errors.Is(readErr, os.ErrNotExist) {
+			return reportErr(readErr)
+		}
+		if len(components) > 0 {
+			var lock map[string]any
+			if err := json.Unmarshal(lockBytes, &lock); err != nil {
+				return reportErr(err)
+			}
+			tools, ok := lock["tools"].(map[string]any)
+			if !ok {
+				tools = map[string]any{}
+				lock["tools"] = tools
+			}
+			for _, state := range componentResults {
+				if state.Version != "" {
+					tools[state.Name] = state.Version
+				}
+			}
+			lockBytes, err = json.MarshalIndent(lock, "", "  ")
+			if err != nil {
+				return reportErr(err)
+			}
+			lockBytes = append(lockBytes, '\n')
+		}
+		created := false
+		if _, statErr := os.Lstat(lockPath); errors.Is(statErr, os.ErrNotExist) {
+			created, err = writeIfMissing(lockPath, lockBytes, *dryRun)
+		} else if statErr != nil {
+			return reportErr(statErr)
+		} else if len(components) > 0 && !*dryRun {
+			existing, err := os.ReadFile(lockPath)
+			if err != nil {
+				return reportErr(err)
+			}
+			if bytes.Equal(bytes.TrimSpace(existing), bytes.TrimSpace(lockBytes)) {
+				fmt.Println("SKIP unchanged:", lockPath)
+			} else {
+				backupPath, err := backupAndWrite(lockPath, lockBytes)
+				if err != nil {
+					return reportErr(err)
+				}
+				fmt.Printf("UPDATED: %s (backup: %s)\n", lockPath, backupPath)
+			}
+		} else if len(components) > 0 {
+			existing, err := os.ReadFile(lockPath)
+			if err != nil {
+				return reportErr(err)
+			}
+			if bytes.Equal(bytes.TrimSpace(existing), bytes.TrimSpace(lockBytes)) {
+				fmt.Println("SKIP unchanged:", lockPath)
+			} else {
+				fmt.Println("WOULD BACKUP:", lockPath+".bak")
+				fmt.Println("WOULD UPDATE:", lockPath)
+			}
+		}
+		if err != nil {
+			return reportErr(err)
+		}
+		if created {
+			writes++
+		}
+	}
+	if envName == "cloud" && len(components) > 0 {
+		cloudScriptPath := filepath.Join(target, filepath.FromSlash(".agentkit/codex-cloud/install.sh"))
+		created, err := writeIfMissing(cloudScriptPath, cloudInstallScript(components), *dryRun)
 		if err != nil {
 			return reportErr(err)
 		}
@@ -182,20 +450,90 @@ func initProject(args []string) int {
 		fmt.Printf("Setup complete: %d file(s) created; existing files were skipped.\n", writes)
 	}
 	if cfg, state, _ := loadProjectManifest(target); state == "found" && cfg != nil {
-		var missingInManifest []string
-		for _, p := range selected {
-			if !contains(cfg.Providers, p) {
-				missingInManifest = append(missingInManifest, p)
+		if envName == "" {
+			var missingInManifest []string
+			for _, p := range selected {
+				if !contains(cfg.Providers, p) {
+					missingInManifest = append(missingInManifest, p)
+				}
+			}
+			if len(missingInManifest) > 0 {
+				fmt.Printf("Warning: existing agentkit.json does not list provider(s): %s (update providers in agentkit.json so status/diff/update track them)\n", strings.Join(missingInManifest, ","))
 			}
 		}
-		if len(missingInManifest) > 0 {
-			fmt.Printf("Warning: existing agentkit.json does not list provider(s): %s (update providers in agentkit.json so status/diff/update track them)\n", strings.Join(missingInManifest, ","))
+		if envName != "" {
+			if _, ok := cfg.Environments[envName]; !ok {
+				fmt.Printf("Warning: existing agentkit.json does not record the %s environment profile; review it manually so status/doctor can track that environment.\n", envName)
+			}
 		}
 	}
 	if writes == 0 {
 		fmt.Println("Nothing changed. Review existing files manually before updating them.")
 	}
+	if componentFailures > 0 {
+		fmt.Printf("Setup recorded core files and supported components; %d selected component(s) need attention.\n", componentFailures)
+		return 1
+	}
 	return 0
+}
+
+func sameNames(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for _, name := range a {
+		if !contains(b, name) {
+			return false
+		}
+	}
+	return true
+}
+
+func mergeComponentNames(groups ...[]string) []string {
+	var merged []string
+	for _, group := range groups {
+		for _, name := range group {
+			if !contains(merged, name) {
+				merged = append(merged, name)
+			}
+		}
+	}
+	return merged
+}
+
+func sameEnvironmentProfile(a, b environmentProfile) bool {
+	return a.Provider == b.Provider && sameNames(a.Providers, b.Providers) && sameNames(a.Components, b.Components)
+}
+
+func backupAndWrite(path string, content []byte) (string, error) {
+	original, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read existing %s: %w", path, err)
+	}
+	backupPath := path + ".bak"
+	for suffix := 1; ; suffix++ {
+		if _, err := os.Lstat(backupPath); errors.Is(err, os.ErrNotExist) {
+			break
+		} else if err != nil {
+			return "", fmt.Errorf("inspect backup path: %w", err)
+		}
+		backupPath = fmt.Sprintf("%s.bak.%d", path, suffix)
+	}
+	backup, err := os.OpenFile(backupPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return "", fmt.Errorf("create backup %s: %w", backupPath, err)
+	}
+	if _, err := backup.Write(original); err != nil {
+		_ = backup.Close()
+		return "", fmt.Errorf("write backup %s: %w", backupPath, err)
+	}
+	if err := backup.Close(); err != nil {
+		return "", fmt.Errorf("close backup %s: %w", backupPath, err)
+	}
+	if err := os.WriteFile(path, content, 0o644); err != nil {
+		return backupPath, fmt.Errorf("update %s (backup kept at %s): %w", path, backupPath, err)
+	}
+	return backupPath, nil
 }
 
 func parseTargetStrictJSON(name string, args []string) (string, bool, bool, int) {
@@ -294,6 +632,19 @@ func doctor(args []string) int {
 		providerCLI[provider] = found
 	}
 	cfg, manifestState, manifestErr := loadProjectManifest(target)
+	selectedComponentStates := []componentState{}
+	if cfg != nil {
+		selectedComponentStates = manifestComponentStates(cfg)
+		for _, state := range selectedComponentStates {
+			if state.Status != "ready" {
+				issues++
+			}
+		}
+	}
+	cloudState := cloudArtifacts(target, cfg)
+	if cloudState.Status == "missing" {
+		issues++
+	}
 	urlEnv, tokenEnv := "MEMORA_URL", "MEMORA_TOKEN"
 	if cfg != nil {
 		if strings.TrimSpace(cfg.Memory.EndpointEnv) != "" {
@@ -398,12 +749,12 @@ func doctor(args []string) int {
 			stackList = append(stackList, stackJSON{Name: s.Name, Manifest: s.Manifest, Commands: s.Commands})
 		}
 		report := struct {
-			Version        string          `json:"version"`
-			Runtime        string          `json:"runtime"`
-			Target         string          `json:"target"`
-			GitFound       bool            `json:"git_found"`
-			ProviderCLIs   map[string]bool `json:"provider_clis"`
-			Memora         struct {
+			Version      string          `json:"version"`
+			Runtime      string          `json:"runtime"`
+			Target       string          `json:"target"`
+			GitFound     bool            `json:"git_found"`
+			ProviderCLIs map[string]bool `json:"provider_clis"`
+			Memora       struct {
 				EndpointEnv string `json:"endpoint_env"`
 				TokenEnv    string `json:"token_env"`
 				Status      string `json:"status"`
@@ -420,10 +771,12 @@ func doctor(args []string) int {
 				Status string `json:"status"`
 				Error  string `json:"error,omitempty"`
 			} `json:"lockfile"`
-			DetectedStacks       []stackJSON `json:"detected_stacks"`
-			CrossProviderWarnings []string   `json:"cross_provider_warnings,omitempty"`
-			BackupFiles          []string    `json:"backup_files,omitempty"`
-			Issues               int         `json:"issues"`
+			Components            []componentState   `json:"components"`
+			CodexCloud            cloudArtifactState `json:"codex_cloud"`
+			DetectedStacks        []stackJSON        `json:"detected_stacks"`
+			CrossProviderWarnings []string           `json:"cross_provider_warnings,omitempty"`
+			BackupFiles           []string           `json:"backup_files,omitempty"`
+			Issues                int                `json:"issues"`
 		}{
 			Version:               version,
 			Runtime:               runtime.GOOS + "/" + runtime.GOARCH,
@@ -448,6 +801,8 @@ func doctor(args []string) int {
 		report.Manifest.VersionNotice = versionNotice
 		report.Lockfile.Status = lockState
 		report.Lockfile.Error = lockErrStr
+		report.Components = selectedComponentStates
+		report.CodexCloud = cloudState
 		if code := printJSON(report); code != 0 {
 			return code
 		}
@@ -471,6 +826,22 @@ func doctor(args []string) int {
 			found = "found"
 		}
 		fmt.Printf("Provider CLI %s: %s\n", provider, found)
+	}
+	for _, state := range selectedComponentStates {
+		fmt.Printf("Component %-10s %s", state.Name, strings.ToUpper(state.Status))
+		if state.Environment != "" && state.Environment != "default" {
+			fmt.Printf(" [%s]", state.Environment)
+		}
+		if state.Version != "" {
+			fmt.Printf(" (%s)", state.Version)
+		}
+		if state.Detail != "" {
+			fmt.Printf(" — %s", state.Detail)
+		}
+		fmt.Println()
+	}
+	if cloudState.Status != "not_selected" {
+		fmt.Printf("Codex Cloud artifacts: %s; publication: %s\n", cloudState.Status, cloudState.Publication)
 	}
 	switch memoraState {
 	case "configured":
@@ -548,6 +919,20 @@ func status(args []string) int {
 		Path   string `json:"path"`
 		Status string `json:"status"`
 	}
+	componentReport := []componentState{}
+	componentIssues := 0
+	if cfg != nil {
+		componentReport = manifestComponentStates(cfg)
+		for _, state := range componentReport {
+			if state.Status != "ready" {
+				componentIssues++
+			}
+		}
+	}
+	cloudState := cloudArtifacts(target, cfg)
+	if cloudState.Status == "missing" {
+		componentIssues++
+	}
 	entries := make([]statusEntry, 0, len(paths))
 	present := 0
 	for _, name := range paths {
@@ -561,13 +946,15 @@ func status(args []string) int {
 	}
 	if asJSON {
 		report := struct {
-			Target         string        `json:"target"`
-			ManifestStatus string        `json:"manifest_status"`
-			Profile        string        `json:"profile"`
-			Providers      []string      `json:"providers"`
-			Present        int           `json:"present"`
-			Total          int           `json:"total"`
-			Files          []statusEntry `json:"files"`
+			Target         string             `json:"target"`
+			ManifestStatus string             `json:"manifest_status"`
+			Profile        string             `json:"profile"`
+			Providers      []string           `json:"providers"`
+			Present        int                `json:"present"`
+			Total          int                `json:"total"`
+			Files          []statusEntry      `json:"files"`
+			Components     []componentState   `json:"components"`
+			CodexCloud     cloudArtifactState `json:"codex_cloud"`
 		}{
 			Target:         target,
 			ManifestStatus: manifestState,
@@ -576,11 +963,13 @@ func status(args []string) int {
 			Present:        present,
 			Total:          len(paths),
 			Files:          entries,
+			Components:     componentReport,
+			CodexCloud:     cloudState,
 		}
 		if code := printJSON(report); code != 0 {
 			return code
 		}
-		if strict && (present < len(paths) || manifestState == "invalid") {
+		if strict && (present < len(paths) || manifestState == "invalid" || componentIssues > 0) {
 			return 1
 		}
 		return 0
@@ -600,8 +989,24 @@ func status(args []string) int {
 			fmt.Printf("MISSING %s\n", filepath.FromSlash(e.Path))
 		}
 	}
+	for _, c := range componentReport {
+		fmt.Printf("COMPONENT %-10s %s", c.Name, strings.ToUpper(c.Status))
+		if c.Environment != "" && c.Environment != "default" {
+			fmt.Printf(" [%s]", c.Environment)
+		}
+		if c.Version != "" {
+			fmt.Printf(" (%s)", c.Version)
+		}
+		if c.Detail != "" {
+			fmt.Printf(" — %s", c.Detail)
+		}
+		fmt.Println()
+	}
+	if cloudState.Status != "not_selected" {
+		fmt.Printf("Codex Cloud artifacts: %s; publication: %s\n", cloudState.Status, cloudState.Publication)
+	}
 	fmt.Printf("%d/%d checked paths present (provider-specific paths may be intentionally absent).\n", present, len(paths))
-	if strict && (present < len(paths) || manifestState == "invalid") {
+	if strict && (present < len(paths) || manifestState == "invalid" || componentIssues > 0) {
 		return 1
 	}
 	return 0

@@ -43,11 +43,13 @@ var providerSource = map[string]string{
 }
 
 type projectConfig struct {
-	SchemaVersion int      `json:"schema_version"`
-	AgentKit      string   `json:"agentkit"`
-	Profile       string   `json:"profile"`
-	Providers     []string `json:"providers"`
-	Rules         []string `json:"rules"`
+	SchemaVersion int                           `json:"schema_version"`
+	AgentKit      string                        `json:"agentkit"`
+	Profile       string                        `json:"profile"`
+	Providers     []string                      `json:"providers"`
+	Rules         []string                      `json:"rules"`
+	Components    []string                      `json:"components,omitempty"`
+	Environments  map[string]environmentProfile `json:"environments,omitempty"`
 	Memory        struct {
 		Provider    string `json:"provider"`
 		Enabled     bool   `json:"enabled"`
@@ -59,6 +61,12 @@ type projectConfig struct {
 		Isolation             string `json:"isolation"`
 		FileOwnershipRequired bool   `json:"file_ownership_required"`
 	} `json:"parallel_work"`
+}
+
+type environmentProfile struct {
+	Provider   string   `json:"provider,omitempty"`
+	Providers  []string `json:"providers,omitempty"`
+	Components []string `json:"components,omitempty"`
 }
 
 type managedFile struct {
@@ -110,7 +118,7 @@ func defaultLockFileContent() ([]byte, error) {
 		Tools         map[string]*string `json:"tools"`
 	}{
 		SchemaVersion: 1,
-		Note:          "Optional upstream tool pins. Fill exact versions after choosing project-compatible releases; AgentKit does not download tools.",
+		Note:          "Exact CLI versions observed by AgentKit after installation; skill and MCP setup may be separate.",
 		Tools: map[string]*string{
 			"openspec":     nil,
 			"superpowers":  nil,
@@ -120,6 +128,11 @@ func defaultLockFileContent() ([]byte, error) {
 			"context_mode": nil,
 			"ponytail":     nil,
 			"anti_slop":    nil,
+			"context-mode": nil,
+			"playwright":   nil,
+			"semgrep":      nil,
+			"gitleaks":     nil,
+			"trivy":        nil,
 		},
 	}
 	b, err := json.MarshalIndent(lock, "", "  ")
@@ -313,6 +326,28 @@ func validateProjectManifest(cfg *projectConfig) []string {
 			if _, ok := providerDest[p]; !ok {
 				errs = append(errs, fmt.Sprintf("unknown provider %q", p))
 			}
+		}
+	}
+	for environment, profile := range cfg.Environments {
+		switch environment {
+		case "local":
+			if len(profile.Providers) == 0 {
+				errs = append(errs, "environments.local.providers must not be empty")
+			}
+			for _, provider := range profile.Providers {
+				if _, ok := providerDest[provider]; !ok {
+					errs = append(errs, fmt.Sprintf("unknown local provider %q", provider))
+				}
+			}
+		case "cloud":
+			if profile.Provider != "codex-cloud" {
+				errs = append(errs, fmt.Sprintf("unknown cloud provider %q (expected codex-cloud)", profile.Provider))
+			}
+		default:
+			errs = append(errs, fmt.Sprintf("unknown environment %q (expected local or cloud)", environment))
+		}
+		if _, err := parseComponents(strings.Join(profile.Components, ","), ""); err != nil {
+			errs = append(errs, fmt.Sprintf("invalid %s components: %v", environment, err))
 		}
 	}
 	return errs
